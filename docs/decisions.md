@@ -8,16 +8,11 @@ This file records `UNVERIFIED` checks, temporary assumptions for Section 8 open 
 
 ### 1. Official Playwright Docker base image with `arm64` support (Section 1)
 
-- **Checked on:** 2026-12-02
-- **Commands / Sources:**
-  - `npm view playwright version` -> `1.65.2`
-  - `https://mcr.microsoft.com/v2/playwright/tags/list` -> confirmed `v1.65.2-noble`, `v1.65.2-noble-amd64`, `v1.65.2-noble-arm64`, `v1.65.2`, `v1.65.2-arm64`, `v1.65.2-jammy-arm64`
-  - `docker manifest inspect mcr.microsoft.com/playwright:v1.65.2-noble`
-- **Finding:** **Verified.** `mcr.microsoft.com/playwright:v1.65.2-noble` is a multi-architecture OCI index containing:
-  - `linux/amd64` (`sha256:3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c`)
-  - `linux/arm64` (`sha256:84e34788d938177a099ac64088e9419d3c470800a50c0c2ff1244e67136fb17a`)
-- **Decision / Phase 1 override:** Phase 1 uses `node:22-slim` because the Playwright base image download was too slow; Phase 2 must switch to a pinned Playwright image matching the npm Playwright version, and the arm64 tag check is still pending.
-- **Runtime user (Phase 1):** `Dockerfile` uses `node:22-slim` and runs as non-root `USER node`.
+- **Status:** **PENDING** (not yet runtime-verified)
+- **Notes:**
+  - Registry tag/manifest check saw `mcr.microsoft.com/playwright:v1.65.2-noble` with `linux/amd64` and `linux/arm64` manifest entries, but pulling and booting the image timed out locally.
+  - **Phase 1 override:** Phase 1 uses `node:22-slim` because the Playwright base image download was too slow. Phase 2 must switch to a pinned Playwright image matching the npm Playwright version. The arm64 tag check is still pending.
+  - **Runtime user (Phase 1):** `Dockerfile` uses `node:22-slim` and runs as non-root `USER node`.
 
 ---
 
@@ -36,4 +31,4 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 
 - **Static-only `POST /v1/fetch` in Phase 1:** Per phase plan, `POST /v1/fetch` is wired for `mode: "static"` only. `render` and `auto` modes return `400` / unsupported-mode error until Phase 2. `robots.txt` checking and per-domain rate limiting are not yet implemented (Phase 3); therefore Phase 1 manual/automated demos target only the local fixture HTTP server and never real external sites.
 - **`safe-fetch.ts` written from scratch:** No `reference/` files were present, so `src/fetch/ssrf.ts` and `src/fetch/safe-fetch.ts` were implemented from scratch.
-- **Test-only overrides for offline testing:** Production `ssrf.ts` (`vetUrl` / `isBlockedIp`) strictly enforces `http:`/`https:`, ports `80`/`443`, no URL credentials, and blocks all private/loopback/CGNAT/link-local/metadata ranges. `safe-fetch.ts` accepts an optional, code-only `TestOverrides` parameter (custom DNS lookup, allowed local test ports, allow-private-ip flag) that is **never** read from `process.env` or runtime config and defaults to strict production enforcement. `tests/ssrf.test.ts` runs all 40+ hostile URL and port/IP blocking assertions against the unmodified production vetting rules without overrides.
+- **Test-only connector/DNS hooks for offline testing:** Production `ssrf.ts` (`vetUrl` / `isBlockedIp` / `isBlockedHostname`) is completely unmodified and strictly enforces `http:`/`https:`, ports `80`/`443`, no URL credentials, and blocks all private/loopback/CGNAT/link-local/metadata ranges. `safe-fetch.ts` accepts an optional, code-only `SafeFetchTestHooks` parameter (`dnsLookup` and `createDispatcher`) passed in code by tests/demo only and **never** read from `process.env` or runtime config (defaulting strictly to production DNS and pinned `undici` dispatcher). `tests/ssrf.test.ts` runs all 57 distinct hostile URL cases against unmodified `vetUrl` and `safeFetchStatic` with real production rules.
