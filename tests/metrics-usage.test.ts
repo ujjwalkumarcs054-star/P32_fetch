@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -353,5 +355,38 @@ describe('Phase 4: /metrics and /v1/usage', { timeout: 60_000 }, () => {
     expect(queries.length).toBe(2);
     expect(queries[0]!.params[0]).toBe('caller-alpha');
     expect(queries[1]!.params[0]).toBe('caller-alpha');
+  });
+
+  it('refuses to start server process when METRICS_TOKEN is missing or empty', async () => {
+    const execFileAsync = promisify(execFile);
+    for (const badMetricsToken of [undefined, '', '   ']) {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        DATABASE_URL: `postgres://fetch_user:${secretDbPassword}@127.0.0.1:1/fetch_service`,
+      };
+      if (badMetricsToken === undefined) {
+        delete env['METRICS_TOKEN'];
+      } else {
+        env['METRICS_TOKEN'] = badMetricsToken;
+      }
+
+      let exitCode = 0;
+      let combined = '';
+      try {
+        await execFileAsync(
+          process.execPath,
+          ['--import', 'tsx', path.resolve('src/server.ts')],
+          { env, timeout: 10_000 },
+        );
+      } catch (err) {
+        const execErr = err as { code?: number; stdout?: string; stderr?: string };
+        exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+        combined = `${execErr.stdout ?? ''}\n${execErr.stderr ?? ''}`;
+      }
+
+      expect(exitCode).not.toBe(0);
+      expect(combined).toContain('METRICS_TOKEN environment variable is required');
+      expect(combined).not.toContain(secretDbPassword);
+    }
   });
 });

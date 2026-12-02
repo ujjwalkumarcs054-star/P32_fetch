@@ -148,6 +148,9 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
 
 async function start(): Promise<void> {
   const config = loadConfig();
+  if (!config.metricsToken) {
+    throw new Error('METRICS_TOKEN environment variable is required');
+  }
   const pool = createPool(config.databaseUrl);
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const candidateSrc = path.resolve(__dirname, '../migrations');

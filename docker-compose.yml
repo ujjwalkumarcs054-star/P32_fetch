@@ -4,10 +4,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev_postgres_admin_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-fetch_service}
       FETCH_DB_USER: ${FETCH_DB_USER:-fetch_app}
-      FETCH_DB_PASSWORD: ${FETCH_DB_PASSWORD:-dev_fetch_app_change_me}
+      FETCH_DB_PASSWORD: ${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -31,7 +31,7 @@ services:
       PORT: ${PORT:-3000}
       HOST: ${HOST:-0.0.0.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      METRICS_TOKEN: ${METRICS_TOKEN:-dev_metrics_token_change_me}
+      METRICS_TOKEN: ${METRICS_TOKEN:?METRICS_TOKEN is required}
       BOT_INFO_URL: ${BOT_INFO_URL:-https://example.com/bot}
       FETCH_DEFAULT_TIMEOUT_MS: ${FETCH_DEFAULT_TIMEOUT_MS:-10000}
       FETCH_MAX_TIMEOUT_MS: ${FETCH_MAX_TIMEOUT_MS:-30000}
@@ -41,7 +41,7 @@ services:
       SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-5368709120}
       DOMAIN_MIN_INTERVAL_MS: ${DOMAIN_MIN_INTERVAL_MS:-2000}
       ROBOTS_CACHE_TTL_MS: ${ROBOTS_CACHE_TTL_MS:-86400000}
-      DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:-dev_fetch_app_change_me}@postgres:5432/${POSTGRES_DB:-fetch_service}
+      DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     volumes:
       - shots_data:/data/shots
     ports:
