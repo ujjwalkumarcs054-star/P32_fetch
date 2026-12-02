@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "cheerio": "^1.0.0",
+    "fast-xml-parser": "5.12.1",
     "fastify": "^5.2.1",
     "pg": "^8.13.3",
     "playwright": "1.65.2",

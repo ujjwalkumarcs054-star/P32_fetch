@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -24,7 +23,7 @@ import {
   verifyStaticBearerToken,
   type TokenStore,
 } from './shared/auth.js';
-import { createPool, healthCheckDb, runMigrations } from './shared/db.js';
+import { createPool, healthCheckDb } from './shared/db.js';
 import { MetricsRegistry } from './shared/metrics.js';
 import { sanitizeErrorMessage } from './shared/sanitize.js';
 
@@ -152,12 +151,6 @@ async function start(): Promise<void> {
     throw new Error('METRICS_TOKEN environment variable is required');
   }
   const pool = createPool(config.databaseUrl);
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const candidateSrc = path.resolve(__dirname, '../migrations');
-  const candidateDist = path.resolve(__dirname, '../../migrations');
-  const migrationsDir = fs.existsSync(candidateSrc) ? candidateSrc : candidateDist;
-
-  await runMigrations(pool, migrationsDir);
 
   const app = await buildServer({ config, pool });
 

@@ -1,6 +1,175 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
+
+export interface RoleBootstrapOptions {
+  fetchDbUser: string;
+  fetchDbPassword: string | null;
+  signalsDbUser: string;
+  signalsDbPassword: string | null;
+  postgresDb: string;
+}
+
+function escapeIdent(ident: string): string {
+  return Client.prototype.escapeIdentifier(ident);
+}
+
+function escapeLit(val: string): string {
+  return Client.prototype.escapeLiteral(val);
+}
+
+export async function ensureRuntimeRolesAndSchemas(
+  pool: Pool,
+  opts: RoleBootstrapOptions,
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    const meRes = await client.query<{ current_user: string }>('SELECT current_user');
+    const ownerRole = meRes.rows[0]?.current_user;
+    if (!ownerRole) {
+      throw new Error('Could not resolve current Postgres migration role');
+    }
+    const ownerIdent = escapeIdent(ownerRole);
+    const fetchIdent = escapeIdent(opts.fetchDbUser);
+    const signalsIdent = escapeIdent(opts.signalsDbUser);
+    const dbIdent = escapeIdent(opts.postgresDb);
+
+    await client.query('BEGIN');
+
+    // Create/harden runtime roles idempotently (no superuser, no schema/db creation).
+    const fetchExists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [
+      opts.fetchDbUser,
+    ]);
+    if (fetchExists.rowCount === 0) {
+      if (!opts.fetchDbPassword) {
+        throw new Error('FETCH_DB_PASSWORD is required when creating fetch runtime role');
+      }
+      await client.query(
+        `CREATE ROLE ${fetchIdent} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.fetchDbPassword)}`,
+      );
+    } else if (opts.fetchDbPassword) {
+      await client.query(
+        `ALTER ROLE ${fetchIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.fetchDbPassword)}`,
+      );
+    } else {
+      await client.query(`ALTER ROLE ${fetchIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
+    }
+
+    const signalsExists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [
+      opts.signalsDbUser,
+    ]);
+    if (signalsExists.rowCount === 0) {
+      if (!opts.signalsDbPassword) {
+        throw new Error('SIGNALS_DB_PASSWORD is required when creating signals runtime role');
+      }
+      await client.query(
+        `CREATE ROLE ${signalsIdent} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.signalsDbPassword)}`,
+      );
+    } else if (opts.signalsDbPassword) {
+      await client.query(
+        `ALTER ROLE ${signalsIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.signalsDbPassword)}`,
+      );
+    } else {
+      await client.query(`ALTER ROLE ${signalsIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
+    }
+
+    // Ensure schemas exist and are owned by the migration owner role (not runtime roles).
+    await client.query(`CREATE SCHEMA IF NOT EXISTS "fetch" AUTHORIZATION ${ownerIdent}`);
+    await client.query(`CREATE SCHEMA IF NOT EXISTS "signals" AUTHORIZATION ${ownerIdent}`);
+    await client.query(`ALTER SCHEMA "fetch" OWNER TO ${ownerIdent}`);
+    await client.query(`ALTER SCHEMA "signals" OWNER TO ${ownerIdent}`);
+
+    // Transfer ownership of any pre-existing tables/sequences in fetch/signals (e.g. upgraded volume).
+    const tablesRes = await client.query<{ schemaname: string; tablename: string }>(
+      `SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('fetch', 'signals') AND tableowner <> $1`,
+      [ownerRole],
+    );
+    for (const row of tablesRes.rows) {
+      await client.query(
+        `ALTER TABLE ${escapeIdent(row.schemaname)}.${escapeIdent(row.tablename)} OWNER TO ${ownerIdent}`,
+      );
+    }
+
+    const seqsRes = await client.query<{ sequence_schema: string; sequence_name: string }>(
+      `SELECT n.nspname AS sequence_schema, c.relname AS sequence_name
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_roles r ON r.oid = c.relowner
+       WHERE c.relkind = 'S' AND n.nspname IN ('fetch', 'signals') AND r.rolname <> $1`,
+      [ownerRole],
+    );
+    for (const row of seqsRes.rows) {
+      await client.query(
+        `ALTER SEQUENCE ${escapeIdent(row.sequence_schema)}.${escapeIdent(row.sequence_name)} OWNER TO ${ownerIdent}`,
+      );
+    }
+
+    // Revoke schema/DB creation rights from runtime roles and PUBLIC.
+    await client.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
+    await client.query(
+      `REVOKE CREATE ON DATABASE ${dbIdent} FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+    );
+    await client.query(
+      `REVOKE CREATE ON SCHEMA "fetch" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+    );
+    await client.query(
+      `REVOKE CREATE ON SCHEMA "signals" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+    );
+    await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}`);
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function grantRuntimeSchemaPrivileges(
+  pool: Pool,
+  opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser'>,
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    const fetchIdent = escapeIdent(opts.fetchDbUser);
+    const signalsIdent = escapeIdent(opts.signalsDbUser);
+
+    await client.query('BEGIN');
+
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${fetchIdent}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${fetchIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
+
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "fetch" FROM ${signalsIdent}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "fetch" FROM ${signalsIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}`);
+
+    await client.query(`GRANT USAGE ON SCHEMA "fetch" TO ${fetchIdent}`);
+    await client.query(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "fetch" TO ${fetchIdent}`,
+    );
+    await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "fetch" TO ${fetchIdent}`);
+    await client.query(`ALTER ROLE ${fetchIdent} SET search_path = "fetch"`);
+
+    await client.query(`GRANT USAGE ON SCHEMA "signals" TO ${signalsIdent}`);
+    await client.query(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "signals" TO ${signalsIdent}`,
+    );
+    await client.query(
+      `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "signals" TO ${signalsIdent}`,
+    );
+    await client.query(`ALTER ROLE ${signalsIdent} SET search_path = "signals"`);
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 
 export function createPool(connectionString: string): Pool {
   return new Pool({

@@ -8,6 +8,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-fetch_service}
       FETCH_DB_USER: ${FETCH_DB_USER:-fetch_app}
       FETCH_DB_PASSWORD: ${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}
+      SIGNALS_DB_USER: ${SIGNALS_DB_USER:-signals_app}
+      SIGNALS_DB_PASSWORD: ${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -41,11 +43,31 @@ services:
       SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-5368709120}
       DOMAIN_MIN_INTERVAL_MS: ${DOMAIN_MIN_INTERVAL_MS:-2000}
       ROBOTS_CACHE_TTL_MS: ${ROBOTS_CACHE_TTL_MS:-86400000}
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+      SEC_MAX_RPS: ${SEC_MAX_RPS:-3}
       DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+      SIGNALS_DATABASE_URL: postgres://${SIGNALS_DB_USER:-signals_app}:${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     volumes:
       - shots_data:/data/shots
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fetch_service}
+      FETCH_DB_USER: ${FETCH_DB_USER:-fetch_app}
+      FETCH_DB_PASSWORD: ${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}
+      SIGNALS_DB_USER: ${SIGNALS_DB_USER:-signals_app}
+      SIGNALS_DB_PASSWORD: ${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}
+      MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+    command: ["node", "dist/scripts/migrate.js"]
 
 volumes:
   pgdata:

@@ -1,10 +1,15 @@
+export const SEC_HARD_MAX_RPS = 3;
+
 export interface AppConfig {
   port: number;
   host: string;
   logLevel: string;
   databaseUrl: string;
+  signalsDatabaseUrl?: string | null;
   botInfoUrl: string;
   userAgent: string;
+  secUserAgent?: string | null;
+  secMaxRps?: number;
   defaultTimeoutMs: number;
   renderDefaultTimeoutMs: number;
   maxTimeoutMs: number;
@@ -21,6 +26,15 @@ export interface AppConfig {
   metricsToken: string | null;
 }
 
+export interface MigrationConfig {
+  migrationDatabaseUrl: string;
+  fetchDbUser: string;
+  fetchDbPassword: string | null;
+  signalsDbUser: string;
+  signalsDbPassword: string | null;
+  postgresDb: string;
+}
+
 function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
   if (raw === undefined || raw.trim() === '') {
     return fallback;
@@ -31,6 +45,40 @@ function parsePositiveInt(raw: string | undefined, fallback: number, name: strin
     throw new Error(`Invalid positive integer for ${name}`);
   }
   return parsed;
+}
+
+function parsePositiveNumber(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid positive number for ${name}`);
+  }
+  return parsed;
+}
+
+function validatePgIdentifier(raw: string | undefined, fallback: string, name: string): string {
+  const val = raw?.trim() || fallback;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(val)) {
+    throw new Error(`Invalid SQL identifier for ${name}`);
+  }
+  return val;
+}
+
+export function loadMigrationConfig(env: NodeJS.ProcessEnv = process.env): MigrationConfig {
+  const migrationDatabaseUrl = env['MIGRATION_DATABASE_URL']?.trim();
+  if (!migrationDatabaseUrl) {
+    throw new Error('MIGRATION_DATABASE_URL environment variable is required');
+  }
+  return {
+    migrationDatabaseUrl,
+    fetchDbUser: validatePgIdentifier(env['FETCH_DB_USER'], 'fetch_app', 'FETCH_DB_USER'),
+    fetchDbPassword: env['FETCH_DB_PASSWORD']?.trim() || null,
+    signalsDbUser: validatePgIdentifier(env['SIGNALS_DB_USER'], 'signals_app', 'SIGNALS_DB_USER'),
+    signalsDbPassword: env['SIGNALS_DB_PASSWORD']?.trim() || null,
+    postgresDb: validatePgIdentifier(env['POSTGRES_DB'], 'fetch_service', 'POSTGRES_DB'),
+  };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -66,13 +114,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     'FETCH_MAX_DECOMPRESSED_BYTES',
   );
 
+  const secMaxRps = Math.min(
+    SEC_HARD_MAX_RPS,
+    parsePositiveNumber(env['SEC_MAX_RPS'], SEC_HARD_MAX_RPS, 'SEC_MAX_RPS'),
+  );
+
   return {
     port: parsePositiveInt(env['PORT'], 3000, 'PORT'),
     host: env['HOST']?.trim() || '0.0.0.0',
     logLevel: env['LOG_LEVEL']?.trim() || 'info',
     databaseUrl,
+    signalsDatabaseUrl: env['SIGNALS_DATABASE_URL']?.trim() || null,
     botInfoUrl,
     userAgent: `NamekartFetch/1.0 (+${botInfoUrl})`,
+    secUserAgent: env['SEC_USER_AGENT']?.trim() || null,
+    secMaxRps,
     defaultTimeoutMs,
     renderDefaultTimeoutMs,
     maxTimeoutMs,

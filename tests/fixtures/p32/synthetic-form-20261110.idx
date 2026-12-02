@@ -1,0 +1,11 @@
+Description:           SYNTHETIC Daily Index of Forms (UNVERIFIED live SEC format - offline test fixture)
+Last Data Received:    Nov 10 2026
+Comments:              synthetic@test.invalid
+
+Form Type   Company Name                                                  CIK         Date Filed  File Name
+---------------------------------------------------------------------------------------------------------------------------------------------
+10-K        Example Public Corp                                           1234567     2026-11-10  edgar/data/1234567/0001234567-26-000001.txt
+D           Acme Robotics Inc.                                            1987654     2026-11-10  edgar/data/1987654/0001987654-26-000101.txt
+D/A         Horizon Alpha Capital Partners, LP                            2000123     2026-11-10  edgar/data/2000123/0002000123-26-000202.txt
+S-1         Non Form D Company LLC                                        1112223     2026-11-10  edgar/data/1112223/0001112223-26-000303.txt
+D           CloudMesh AI Holdings, Inc.                                   999888      2026-11-10  edgar/data/999888/0000999888-26-000404.txt

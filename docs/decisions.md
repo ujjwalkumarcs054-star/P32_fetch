@@ -74,3 +74,27 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 - **Prometheus `/metrics` implementation (`src/shared/metrics.ts`):** No external observability preset docs were provided, so `/metrics` implements standard Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) with zero new npm dependencies (Section 4). Labels are strictly bounded by fixed allowlists (`mode_used`, `outcome`, `error_code`, `layer`) so hostnames, URLs, caller names, tokens, and `DATABASE_URL` never appear in `/metrics`.
 - **`/metrics` authentication & exposure:** `GET /metrics` requires `Authorization: Bearer <METRICS_TOKEN>` (`METRICS_TOKEN` read in `src/config.ts` only, verified in constant time via `crypto.timingSafeEqual`, failed closed when unset, never logged). The server (`src/server.ts`) refuses to start if `METRICS_TOKEN` is missing or empty, and `docker-compose.yml` requires `METRICS_TOKEN`, `POSTGRES_PASSWORD`, and `FETCH_DB_PASSWORD` via `${VAR:?message}` with no dev defaults (placeholders live in `.env.example` only). `/metrics` **must not be exposed through the public proxy** (internal Prometheus scrape only; also documented in [egress-rules.md](./egress-rules.md)).
 - **`GET /v1/usage`:** Protected by caller Bearer token and strictly scoped to `request.caller.callerName` (current UTC minute/day counters + cumulative `"fetch".fetch_logs` totals).
+
+---
+
+## Phase 5 Implementation Notes, Privacy & UNVERIFIED Assumptions (P32)
+
+- **XML parser package (`fast-xml-parser@5.12.1`):**
+  - Installed with exact pinned version `5.12.1` (no `^` or `~`). Maintainer: `amitgupta <amitgupta.gwl@gmail.com>`. `npm audit --omit=dev` reported `0` production vulnerabilities (`devDependencies` `vitest` / `@vitest/mocker` / `tinypool` reported advisories requiring breaking `vitest@5`).
+  - Configured with `processEntities: false` (disables entity expansion and DTD entity processing), `ignoreDeclaration: true`, `ignorePiTags: true`, `parseTagValue: false` (preserves leading zeros in CIKs), and `maxNestedTags: 64`.
+  - Pre-parse guards explicitly reject any XML containing `<!DOCTYPE` or `<!ENTITY`, and enforce an oversized payload cap of **`10 MB` (`10,485,760` bytes, `FORM_D_XML_MAX_BYTES`)** in both `parser.ts` and `edgar-client.ts`.
+- **Database roles, `MIGRATION_DATABASE_URL`, and `signals` schema (`migrations/003_signals_schema.sql`):**
+  - Migrations run **only** via `scripts/migrate.ts` using `MIGRATION_DATABASE_URL` (separate owner role, e.g. `POSTGRES_USER`, never passed to or read by the running `app`). `src/server.ts` does not call `runMigrations` and does not read `MIGRATION_DATABASE_URL`.
+  - Runtime services use separate unprivileged roles `fetch_app` (`"fetch"` schema) and `signals_app` (`"signals"` schema). Neither runtime role has `SUPERUSER`, `CREATEDB`, `CREATEROLE`, or `CREATE` privileges on the database or any schema, and role/schema bootstrap in `scripts/migrate.ts` (`ensureRuntimeRolesAndSchemas` / `grantRuntimeSchemaPrivileges`) + `docker/postgres-init/01-init-roles.sh` is idempotent so upgrades work on the existing `pgdata` volume without data loss.
+- **SEC EDGAR client policy (`src/p32/edgar-client.ts`):**
+  - Single-process token-bucket limiter enforces a **hard code cap of `3 req/s` (`SEC_HARD_MAX_RPS = 3`, minimum `334 ms` interval, retries and redirect hops included)**. `SEC_MAX_RPS` in config can lower the rate below `3` but never raise it above `3`.
+  - `SEC_USER_AGENT` is read exclusively from config/env and must contain a monitored contact email address; `EdgarClient` refuses to issue any request without it and never invents an address.
+  - Only `https://www.sec.gov` and `https://data.sec.gov` (default HTTPS port, no credentials) are allowed; redirects off those hosts are refused.
+  - HTTP `404` on `form.YYYYMMDD.idx` skips cleanly (weekends/holidays); HTTP `403`/`429` triggers a shared `10-minute` (`600,000 ms`) pause and exponential backoff.
+- **Personal data stored & retention (`signals.funding_related_persons`):**
+  - Public Form D filings include issuer executive officer, director, and promoter names, roles, and addresses. Per Section 0 rule 5 (minimisation), `parser.ts` and `signals.funding_related_persons` extract and store **only public filing `name` and `roles` (`text[]`)**, discarding all street/mailing/ZIP addresses and private contact details. Neither raw XML nor personal names are written to logs.
+  - Retention: `funding_related_persons` rows are linked via `ON DELETE CASCADE` to `signals.funding_events` and are retained for the lifetime of the public SEC filing record in `signals.funding_events` (owner may set a fixed P32 archival TTL later in Section 8).
+- **UNVERIFIED SEC assumptions (synthetic fixtures used in Phase 5):**
+  - Phase 5 tests use **synthetic** offline fixtures only (`tests/fixtures/p32/`) and never call `sec.gov`.
+  - `primary_doc.xml` vs `-index.json` fallback filename consistency across historical SEC filings remains **UNVERIFIED** against live SEC filings (fallback is implemented and tested offline).
+  - Full live Form D XML tag variations (`revenueRange` vs `aggregateNetAssetValueRange`, `yearOfInc` element shape, multi-issuer edge cases) remain **UNVERIFIED** until Phase 6/live verification; `parser.ts` degrades gracefully on missing elements and records unknown element names.
