@@ -36,9 +36,16 @@ services:
       FETCH_MAX_TIMEOUT_MS: ${FETCH_MAX_TIMEOUT_MS:-30000}
       FETCH_DEFAULT_MAX_BYTES: ${FETCH_DEFAULT_MAX_BYTES:-5242880}
       FETCH_MAX_DECOMPRESSED_BYTES: ${FETCH_MAX_DECOMPRESSED_BYTES:-20971520}
+      SHOTS_DIR: ${SHOTS_DIR:-/data/shots}
+      SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-5368709120}
+      DOMAIN_MIN_INTERVAL_MS: ${DOMAIN_MIN_INTERVAL_MS:-2000}
+      ROBOTS_CACHE_TTL_MS: ${ROBOTS_CACHE_TTL_MS:-86400000}
       DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:-dev_fetch_app_change_me}@postgres:5432/${POSTGRES_DB:-fetch_service}
+    volumes:
+      - shots_data:/data/shots
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
 
 volumes:
   pgdata:
+  shots_data:

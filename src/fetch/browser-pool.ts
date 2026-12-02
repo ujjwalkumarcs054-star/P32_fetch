@@ -7,24 +7,33 @@ import {
   sha256Prefixed,
   type IncludeField,
 } from './extract.js';
+import { filterNoise } from './noise.js';
 import {
   startFilteringProxy,
   type BlockedProxyEvent,
   type FilteringProxy,
+  type FilteringProxyOptions,
   type FilteringProxyTestHooks,
 } from './proxy.js';
+import type { DomainRateLimiter } from './rate-limit.js';
+import type { RobotsChecker } from './robots.js';
 import { SsrfError, systemDnsLookup, vetUrl, type DnsLookupFn } from './ssrf.js';
+import { MAX_SCREENSHOT_HEIGHT_PX } from './storage.js';
 
 export type WaitUntilOption = 'domcontentloaded' | 'load' | 'networkidle';
+export type ScreenshotOption = 'none' | 'viewport' | 'full';
 
 export interface RenderRequest {
   url: string;
   waitUntil?: WaitUntilOption;
   waitSelector?: string;
   include?: IncludeField[];
+  screenshot?: ScreenshotOption;
   maxBytes?: number;
   timeoutMs?: number;
   userAgent: string;
+  robotsChecker?: RobotsChecker;
+  rateLimiter?: DomainRateLimiter;
 }
 
 export interface RenderResult {
@@ -35,6 +44,7 @@ export interface RenderResult {
   status: number;
   mode_used: 'render';
   content_type: string;
+  headers: Record<string, string>;
   bytes: number;
   truncated: boolean;
   fetched_at: string;
@@ -49,6 +59,11 @@ export interface RenderResult {
   meta?: Record<string, string>;
   content_hash: string;
   text_hash: string;
+  screenshotBuffer?: {
+    buffer: Buffer;
+    width: number;
+    height: number;
+  };
 }
 
 export interface BrowserPoolTestHooks extends FilteringProxyTestHooks {
@@ -62,6 +77,7 @@ export interface BrowserPoolOptions {
   maxRenderTimeoutMs?: number;
   recyclePages?: number;
   recycleMs?: number;
+  robotsChecker?: RobotsChecker;
   testHooks?: BrowserPoolTestHooks;
 }
 
@@ -79,6 +95,18 @@ const DEFAULT_RENDER_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_RENDER_TIMEOUT_MS = 30_000;
 const DEFAULT_RECYCLE_PAGES = 200;
 const DEFAULT_RECYCLE_MS = 30 * 60 * 1000;
+const VIEWPORT_WIDTH = 1280;
+const VIEWPORT_HEIGHT = 800;
+
+function mapProxyBlockToError(code: string | undefined, message: string): FetchServiceError {
+  if (code === 'bad_scheme') {
+    return new FetchServiceError('bad_scheme', message, 400);
+  }
+  if (code === 'robots_disallowed') {
+    return new FetchServiceError('robots_disallowed', message, 403);
+  }
+  return new FetchServiceError('blocked_address', message, 400);
+}
 
 export class BrowserPool {
   private readonly maxConcurrent: number;
@@ -87,6 +115,7 @@ export class BrowserPool {
   private readonly maxRenderTimeoutMs: number;
   private readonly recyclePages: number;
   private readonly recycleMs: number;
+  private readonly robotsChecker: RobotsChecker | undefined;
   private readonly testHooks: BrowserPoolTestHooks | undefined;
   private readonly dnsLookup: DnsLookupFn;
 
@@ -110,15 +139,12 @@ export class BrowserPool {
     this.maxRenderTimeoutMs = options.maxRenderTimeoutMs ?? DEFAULT_MAX_RENDER_TIMEOUT_MS;
     this.recyclePages = options.recyclePages ?? DEFAULT_RECYCLE_PAGES;
     this.recycleMs = options.recycleMs ?? DEFAULT_RECYCLE_MS;
+    this.robotsChecker = options.robotsChecker;
     this.testHooks = options.testHooks;
     this.dnsLookup = options.testHooks?.dnsLookup ?? systemDnsLookup;
   }
 
   getLaunchArgs(proxyUrl: string): string[] {
-    // Defense in depth:
-    // - --proxy-bypass-list=<-loopback> forces 127.0.0.1/localhost through the filtering proxy.
-    // - --host-resolver-rules blocks Chromium's own DNS resolver except for connecting to the proxy on 127.0.0.1.
-    // - No --no-sandbox or --disable-web-security.
     return [
       `--proxy-server=${proxyUrl}`,
       '--proxy-bypass-list=<-loopback>',
@@ -151,7 +177,8 @@ export class BrowserPool {
       throw new FetchServiceError('render_failed', 'BrowserPool is closed', 503);
     }
     if (!this.proxy) {
-      const hooks: FilteringProxyTestHooks = {
+      const hooks: FilteringProxyOptions = {
+        ...(this.robotsChecker ? { robotsChecker: this.robotsChecker } : {}),
         ...(this.testHooks?.dnsLookup ? { dnsLookup: this.testHooks.dnsLookup } : {}),
         ...(this.testHooks?.connectOverride
           ? { connectOverride: this.testHooks.connectOverride }
@@ -258,10 +285,49 @@ export class BrowserPool {
     }
   }
 
+  private async captureWebpScreenshot(
+    context: BrowserContext,
+    page: Page,
+    mode: 'viewport' | 'full',
+  ): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const cdp = await context.newCDPSession(page);
+    try {
+      let width = VIEWPORT_WIDTH;
+      let height = VIEWPORT_HEIGHT;
+      if (mode === 'full') {
+        const dims = await page.evaluate(() => ({
+          scrollHeight: Math.max(
+            document.documentElement?.scrollHeight ?? 0,
+            document.body?.scrollHeight ?? 0,
+          ),
+        }));
+        height = Math.min(Math.max(dims.scrollHeight, VIEWPORT_HEIGHT), MAX_SCREENSHOT_HEIGHT_PX);
+      }
+      const { data } = await cdp.send('Page.captureScreenshot', {
+        format: 'webp',
+        quality: 85,
+        captureBeyondViewport: mode === 'full',
+        clip: {
+          x: 0,
+          y: 0,
+          width,
+          height,
+          scale: 1,
+        },
+      });
+      return {
+        buffer: Buffer.from(data, 'base64'),
+        width,
+        height,
+      };
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  }
+
   async render(request: RenderRequest): Promise<RenderResult> {
     const totalStart = performance.now();
 
-    // Layer 1 pre-vetting for immediate bad_scheme / blocked_address rejection
     let initialVetted;
     try {
       initialVetted = await vetUrl(request.url, this.dnsLookup);
@@ -272,6 +338,7 @@ export class BrowserPool {
       throw err;
     }
 
+    const activeRobotsChecker = request.robotsChecker ?? this.robotsChecker;
     await this.acquireSlot();
     const blockedBaseline = this.recentBlockedEvents.length;
     let context: BrowserContext | null = null;
@@ -292,22 +359,44 @@ export class BrowserPool {
         acceptDownloads: false,
         permissions: [],
         ignoreHTTPSErrors: Boolean(this.testHooks?.ignoreHttpsErrorsForTest),
-        viewport: { width: 1280, height: 800 },
+        viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
       });
 
-      // Block non-http/https schemes inside the browser (file:, chrome:, view-source:, etc.)
+      let robotsDisallowedErr: FetchServiceError | null = null;
+
       await context.route('**/*', async (route) => {
-        const reqUrl = route.request().url();
+        const req = route.request();
+        const reqUrl = req.url();
         const lower = reqUrl.toLowerCase();
         if (
-          lower.startsWith('http://') ||
-          lower.startsWith('https://') ||
-          lower === 'about:blank'
+          !lower.startsWith('http://') &&
+          !lower.startsWith('https://') &&
+          lower !== 'about:blank'
         ) {
-          await route.continue();
-        } else {
           await route.abort('accessdenied');
+          return;
         }
+
+        if (
+          activeRobotsChecker &&
+          req.isNavigationRequest() &&
+          lower !== 'about:blank' &&
+          reqUrl !== request.url
+        ) {
+          try {
+            await activeRobotsChecker.checkUrl(reqUrl);
+          } catch (err) {
+            if (err instanceof FetchServiceError && err.code === 'robots_disallowed') {
+              if (req.frame() === page?.mainFrame()) {
+                robotsDisallowedErr = err;
+              }
+              await route.abort('accessdenied');
+              return;
+            }
+          }
+        }
+
+        await route.continue();
       });
 
       page = await context.newPage();
@@ -323,6 +412,15 @@ export class BrowserPool {
         const req = res.request();
         const status = res.status();
         const headers = res.headers();
+
+        if (headers['retry-after'] && (status === 429 || status === 503)) {
+          try {
+            const host = new URL(res.url()).hostname;
+            request.rateLimiter?.recordRetryAfter(host, headers['retry-after']);
+          } catch {
+            // ignore malformed url
+          }
+        }
 
         if (req.isNavigationRequest() && req.frame() === page?.mainFrame()) {
           if (status >= 300 && status < 400 && headers['location']) {
@@ -360,21 +458,21 @@ export class BrowserPool {
           timeout: timeoutMs,
         });
       } catch (err) {
+        if (robotsDisallowedErr) {
+          throw robotsDisallowedErr;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.toLowerCase().includes('timeout')) {
           this.needsRecycle = true;
           throw new FetchServiceError('timeout', `Render timed out after ${timeoutMs}ms`, 504);
         }
 
-        // Check if proxy rejected a redirect or target (e.g. CONNECT 403 / ERR_TUNNEL_CONNECTION_FAILED)
         const newBlocked = this.recentBlockedEvents.slice(blockedBaseline);
         const navBlock = newBlocked.find((ev) => ev.method === 'CONNECT' || ev.method === 'GET');
         if (navBlock) {
-          const code = navBlock.code === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
-          throw new FetchServiceError(code, navBlock.message, 400);
+          throw mapProxyBlockToError(navBlock.code, navBlock.message);
         }
 
-        // Fallback: re-vet last redirect hop if one was recorded
         const lastRedirect = redirects[redirects.length - 1];
         if (lastRedirect) {
           try {
@@ -383,6 +481,9 @@ export class BrowserPool {
             if (vetErr instanceof SsrfError) {
               throw new FetchServiceError(vetErr.code, vetErr.message, 400);
             }
+          }
+          if (activeRobotsChecker) {
+            await activeRobotsChecker.checkUrl(lastRedirect);
           }
         }
 
@@ -397,23 +498,33 @@ export class BrowserPool {
         throw new FetchServiceError('render_failed', `Browser render failed: ${msg}`, 502);
       }
 
+      if (robotsDisallowedErr) {
+        throw robotsDisallowedErr;
+      }
+
       if (mainFrameBlockedProxyBody) {
         const blockedInfo = mainFrameBlockedProxyBody as { error?: string; message?: string };
-        const code = blockedInfo.error === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
-        throw new FetchServiceError(
-          code,
+        throw mapProxyBlockToError(
+          blockedInfo.error,
           blockedInfo.message ?? 'Blocked by filtering proxy',
-          400,
         );
       }
 
-      // Check if proxy blocked the final navigation URL directly
       const postGotoBlocked = this.recentBlockedEvents.slice(blockedBaseline);
       const finalNavUrl = page.url();
       const matchingNavBlock = postGotoBlocked.find((ev) => ev.url === finalNavUrl);
       if (matchingNavBlock) {
-        const code = matchingNavBlock.code === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
-        throw new FetchServiceError(code, matchingNavBlock.message, 400);
+        throw mapProxyBlockToError(matchingNavBlock.code, matchingNavBlock.message);
+      }
+
+      // Re-check robots.txt on every redirect hop and final URL (including HTTPS 3xx redirects)
+      if (activeRobotsChecker) {
+        for (const hopUrl of redirects) {
+          await activeRobotsChecker.checkUrl(hopUrl);
+        }
+        if (finalNavUrl && finalNavUrl !== 'about:blank' && finalNavUrl !== request.url) {
+          await activeRobotsChecker.checkUrl(finalNavUrl);
+        }
       }
 
       if (sizeExceeded) {
@@ -468,6 +579,13 @@ export class BrowserPool {
       includeSet.add('text');
 
       const extracted = extractContent(html, 'text/html', includeSet);
+      const { cleanText } = filterNoise(extracted.text);
+
+      let screenshotBuffer: { buffer: Buffer; width: number; height: number } | undefined;
+      if (request.screenshot === 'viewport' || request.screenshot === 'full') {
+        screenshotBuffer = await this.captureWebpScreenshot(context, page, request.screenshot);
+      }
+
       const totalMs = Math.round(performance.now() - totalStart);
 
       return {
@@ -478,6 +596,7 @@ export class BrowserPool {
         status,
         mode_used: 'render',
         content_type: 'text/html',
+        headers: responseHeaders,
         bytes: Math.max(totalObservedBytes, htmlBytes),
         truncated: extracted.truncated,
         fetched_at: new Date().toISOString(),
@@ -491,7 +610,8 @@ export class BrowserPool {
         ...(extracted.links !== undefined ? { links: extracted.links } : {}),
         ...(extracted.meta !== undefined ? { meta: extracted.meta } : {}),
         content_hash: sha256Prefixed(html),
-        text_hash: sha256Prefixed(extracted.text),
+        text_hash: sha256Prefixed(cleanText),
+        ...(screenshotBuffer !== undefined ? { screenshotBuffer } : {}),
       };
     } finally {
       await page?.close().catch(() => {});

@@ -24,7 +24,7 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 
 1. **Hosting target:** Assumed `linux/arm64` (`aarch64`) compatible container deployment; multi-arch image supports local development and ARM target hosts (arm64 runtime boot still pending).
 2. **User-Agent contact & bot-info URL:** `.env.example` uses placeholder `BOT_INFO_URL=https://example.com/bot` and `User-Agent: NamekartFetch/1.0 (+<BOT_INFO_URL>)` until the owner provides the live contact URL/mailbox.
-3. **`robots.txt` override:** Assumed no override (always obey `robots.txt`, to be implemented in Phase 3).
+3. **`robots.txt` override:** Assumed no override (always obey `robots.txt`).
 4. **Caller tokens:** Standalone per-caller hashed tokens stored in `fetch.api_tokens` and created via `scripts/create-token.ts` until/unless a shared token issuer is chosen.
 
 ---
@@ -43,3 +43,25 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 - **Chromium sandbox:** Launched without `--no-sandbox`, `SYS_ADMIN`, privileged mode, or disabled seccomp profile.
 - **HTTPS proxy vetting (`src/fetch/proxy.ts`):** HTTPS requests are vetted at `CONNECT` time on `host:port`. Because TLS traffic is encrypted end-to-end between Chromium and the destination server, the local filtering forward proxy validates the `CONNECT` authority (`host:port`), enforces ports `80`/`443`, rejects credentials, resolves all A/AAAA DNS records via `vetUrl`, rejects if any IP is blocked, and opens the upstream TCP socket directly to `vetted.pinnedIp`.
 - **Defense in depth against browser DNS/loopback bypass:** Chromium is launched with `--proxy-server=http://127.0.0.1:<port>`, `--proxy-bypass-list=<-loopback>`, `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` so Chromium cannot bypass the proxy for loopback targets or resolve DNS itself.
+
+---
+
+## Phase 3 Implementation Notes & Decisions
+
+- **`noise.ts` and `diff.ts` written fresh:** No `reference/noise.js` or `reference/diff.js` files were provided, so both modules were written from scratch (`src/fetch/noise.ts`, `src/fetch/diff.ts`).
+- **Additive snapshot migration:** Added `migrations/002_fetch_snapshots.sql` in the `"fetch"` schema (`snapshots`, `screenshots`, `caller_rate_windows`, `caller_daily_renders`). P32's `signals` schema will use `003_signals_schema.sql` in Phase 5.
+- **`robots.txt` caching, failure, redirect, and sub-resource policy (`src/fetch/robots.ts`):**
+  - Positive (`200` parsed rules, `404`/`410` allow) entries are cached in memory for 24 h; `5xx`, `429`, `401`/`403`, or network/timeout errors fail **closed** (`robots_disallowed`) with a 5-minute negative cache.
+  - Because the `robots.txt` cache is in memory, it **resets on container restart**.
+  - **Redirects & sub-resources:** `robots.txt` is re-checked on **every redirect hop's origin** in both `static` mode (`safeFetchStatic`) and `render` mode (`context.route` for document/navigation requests including frames/redirects). Non-navigation sub-resources (CSS, scripts, images, fonts, XHR/fetch on an already-allowed document) are not blocked by `robots.txt` so legitimate pages render faithfully, while **all** sub-resources remain gated by Layer 2 SSRF vetting (`proxy.ts`) and the hard denylist.
+- **Hard denylist (`src/fetch/robots.ts`, always enforced, no override):** Matches exact domain or any subdomain (`*.domain`):
+  - **Social & professional networks:** `facebook.com`, `fb.com`, `instagram.com`, `threads.net`, `linkedin.com`, `x.com`, `twitter.com`, `tiktok.com`, `snapchat.com`, `reddit.com`, `pinterest.com`, `quora.com`
+  - **Banks & payment portals:** `chase.com`, `bankofamerica.com`, `wellsfargo.com`, `citibank.com`, `citi.com`, `capitalone.com`, `americanexpress.com`, `paypal.com`, `hdfcbank.com`, `icicibank.com`, `sbi.co.in`, `onlinesbi.sbi`, `hsbc.com`, `barclays.co.uk`
+  - **Government login portals:** `login.gov`, `irs.gov`, `ssa.gov`, `usajobs.gov`, `gov.uk`, `service.gov.uk`, `uidai.gov.in`, `incometax.gov.in`, `my.gov.au`, `canada.ca`
+- **Rate limiting (`src/fetch/rate-limit.ts`):**
+  - Per-caller `requests_per_minute` and `render_budget_per_day` are enforced atomically in **Postgres** (`"fetch".caller_rate_windows`, `"fetch".caller_daily_renders`), not in memory.
+  - Global per-target-domain politeness (`2000 ms` minimum interval across all callers, plus `Crawl-delay` and `Retry-After`) sleeps up to `2 s` when the required wait fits within `2000 ms` and the remaining request timeout, and returns `429 rate_limited` with `Retry-After` otherwise. Rate-limit sleeps always run **before** acquiring a browser pool slot, and the wait time is deducted from the request's overall timeout budget.
+- **Snapshot & raw HTML per-record size caps (`src/fetch/storage.ts`):**
+  - Stored `snapshot` text is capped at **2 MB** uncompressed (`2,097,152` bytes, matching the extracted text cap) before gzip compression.
+  - Stored `raw_html` is capped at **5 MB** uncompressed (`5,242,880` bytes) before gzip compression; if raw HTML exceeds 5 MB, it is truncated to 5 MB at UTF-8 character boundaries before compression, and raw HTML is only stored when both `snapshot_key` and `include: ["html"]` are supplied (retained 7 days).
+- **WebP screenshots:** Captured natively via Chromium CDP `Page.captureScreenshot({ format: 'webp', quality: 85, clip })` with full-page height capped at `8000` px and saved to `/data/shots` (no extra npm dependency).

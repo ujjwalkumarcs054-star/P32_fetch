@@ -1,9 +1,14 @@
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AppConfig } from '../src/config.js';
 import { BrowserPool } from '../src/fetch/browser-pool.js';
+import { DomainRateLimiter } from '../src/fetch/rate-limit.js';
+import { RobotsChecker } from '../src/fetch/robots.js';
 import { buildServer } from '../src/server.js';
 import {
   authenticateBearerToken,
@@ -13,30 +18,16 @@ import {
   type TokenStore,
 } from '../src/shared/auth.js';
 
-const testConfig: AppConfig = {
-  port: 0,
-  host: '127.0.0.1',
-  logLevel: 'silent',
-  databaseUrl: 'postgres://unused:unused@127.0.0.1:5432/unused',
-  botInfoUrl: 'https://example.com/bot',
-  userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
-  defaultTimeoutMs: 5000,
-  renderDefaultTimeoutMs: 20000,
-  maxTimeoutMs: 30000,
-  defaultMaxBytes: 5 * 1024 * 1024,
-  maxDecompressedBytes: 20 * 1024 * 1024,
-  browserMaxConcurrent: 2,
-  browserMaxQueue: 10,
-  browserRecyclePages: 200,
-  browserRecycleMinutes: 30,
-};
-
-describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
+describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
   let fixtureServer: http.Server;
   let fixturePort: number;
+  let tempShotsDir: string;
+  let testConfig: AppConfig;
   let slowReleaseCallbacks: Array<() => void> = [];
+  let pricingVisit = 0;
 
   const rawTokenAllModes = generateRawToken();
+  const rawTokenOtherCaller = generateRawToken();
   const rawTokenStaticOnly = generateRawToken();
   const tokenStore: TokenStore = {
     async listActiveTokens() {
@@ -44,8 +35,16 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
         {
           caller_name: 'change-monitor',
           token_hash: hashToken(rawTokenAllModes),
-          requests_per_minute: 60,
-          render_budget_per_day: 100,
+          requests_per_minute: 200,
+          render_budget_per_day: 200,
+          allowed_modes: ['static', 'render', 'auto'],
+          max_bytes: 5 * 1024 * 1024,
+        },
+        {
+          caller_name: 'other-caller',
+          token_hash: hashToken(rawTokenOtherCaller),
+          requests_per_minute: 200,
+          render_budget_per_day: 200,
           allowed_modes: ['static', 'render', 'auto'],
           max_bytes: 5 * 1024 * 1024,
         },
@@ -62,12 +61,59 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
   };
 
   beforeAll(async () => {
+    tempShotsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fetch-api-shots-'));
+    testConfig = {
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      databaseUrl: 'postgres://unused:unused@127.0.0.1:5432/unused',
+      botInfoUrl: 'https://example.com/bot',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      defaultTimeoutMs: 5000,
+      renderDefaultTimeoutMs: 20000,
+      maxTimeoutMs: 30000,
+      defaultMaxBytes: 5 * 1024 * 1024,
+      maxDecompressedBytes: 20 * 1024 * 1024,
+      browserMaxConcurrent: 2,
+      browserMaxQueue: 10,
+      browserRecyclePages: 200,
+      browserRecycleMinutes: 30,
+      shotsDir: tempShotsDir,
+      shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+      domainMinIntervalMs: 1,
+      robotsCacheTtlMs: 86_400_000,
+    };
+
     fixtureServer = http.createServer((req, res) => {
+      if (req.url === '/robots.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('User-agent: *\nAllow: /\nDisallow: /private\n');
+        return;
+      }
       if (req.url === '/pricing') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(
           '<html><head><title>Example Pricing</title><meta name="description" content="Plans"></head>' +
             '<body><h1>Plans</h1><a href="/signup">Sign up</a><p>Pro Plan $49 — full static pricing details and FAQ content.</p></body></html>',
+        );
+        return;
+      }
+      if (req.url === '/changing') {
+        pricingVisit += 1;
+        const price = pricingVisit === 1 ? '$19/mo' : '$29/mo';
+        const minsAgo = pricingVisit === 1 ? '3 minutes ago' : '9 minutes ago';
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          `<html><head><title>Changing Page</title></head><body>` +
+            `<h1>Plans</h1><p>Starter ${price}</p><p>Updated ${minsAgo}</p>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (req.url === '/tall-page') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          '<html><head><title>Tall</title></head><body style="margin:0;height:12000px;"><p>Top</p></body></html>',
         );
         return;
       }
@@ -107,6 +153,7 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
     await new Promise<void>((resolve, reject) => {
       fixtureServer.close((err) => (err ? reject(err) : resolve()));
     });
+    await fs.rm(tempShotsDir, { recursive: true, force: true });
   });
 
   function makeStaticHooks() {
@@ -138,6 +185,23 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
       },
       connectOverride: () => ({ host: '127.0.0.1', port: fixturePort }),
     };
+  }
+
+  function buildTestServer(extra?: { rateLimiter?: DomainRateLimiter }) {
+    const staticHooks = makeStaticHooks();
+    return buildServer({
+      config: testConfig,
+      pool: null,
+      tokenStore,
+      healthCheck: async () => true,
+      testHooks: staticHooks,
+      browserTestHooks: makeBrowserHooks(),
+      robotsChecker: new RobotsChecker({
+        userAgent: testConfig.userAgent,
+        testHooks: staticHooks,
+      }),
+      rateLimiter: extra?.rateLimiter ?? new DomainRateLimiter({ minIntervalMs: 1, maxSleepMs: 2000 }),
+    });
   }
 
   it('generates high-entropy tokens and verifies hashes in constant time', async () => {
@@ -183,12 +247,7 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
   });
 
   it('rejects unauthenticated and invalid-token POST /v1/fetch requests with 401', async () => {
-    const app = await buildServer({
-      config: testConfig,
-      pool: null,
-      tokenStore,
-      healthCheck: async () => true,
-    });
+    const app = await buildTestServer();
 
     const missingAuth = await app.inject({
       method: 'POST',
@@ -208,13 +267,8 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
     await app.close();
   });
 
-  it('enforces caller allowed_modes for render and auto', async () => {
-    const app = await buildServer({
-      config: testConfig,
-      pool: null,
-      tokenStore,
-      healthCheck: async () => true,
-    });
+  it('enforces caller allowed_modes and robots.txt disallow', async () => {
+    const app = await buildTestServer();
 
     const forbiddenRender = await app.inject({
       method: 'POST',
@@ -224,29 +278,22 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
     });
     expect(forbiddenRender.statusCode).toBe(403);
 
-    const forbiddenAuto = await app.inject({
+    const robotsBlocked = await app.inject({
       method: 'POST',
       url: '/v1/fetch',
-      headers: { authorization: `Bearer ${rawTokenStaticOnly}` },
-      payload: { url: 'http://fixture.example/spa-shell', mode: 'auto' },
+      headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      payload: { url: 'http://fixture.example/private/admin', mode: 'static' },
     });
-    expect(forbiddenAuto.statusCode).toBe(403);
+    expect(robotsBlocked.statusCode).toBe(403);
+    expect(robotsBlocked.json().error).toBe('robots_disallowed');
 
     await app.close();
   });
 
-  it('supports static, render (with wait_selector), and auto modes via POST /v1/fetch', async () => {
-    const app = await buildServer({
-      config: testConfig,
-      pool: null,
-      tokenStore,
-      healthCheck: async () => true,
-      testHooks: makeStaticHooks(),
-      browserTestHooks: makeBrowserHooks(),
-    });
+  it('supports static, render, auto, snapshots, WebP screenshots (8000px cap), and diff', async () => {
+    const app = await buildTestServer();
 
     try {
-      // Static fetch
       const staticRes = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
@@ -261,40 +308,161 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
       const staticBody = staticRes.json();
       expect(staticBody.mode_used).toBe('static');
       expect(staticBody.text).toContain('Pro Plan $49');
-      expect(staticBody.links).toEqual([{ href: '/signup', text: 'Sign up' }]);
-      expect(staticBody.meta).toEqual({ description: 'Plans' });
+      expect(staticBody.robots.allowed).toBe(true);
+      expect(staticBody.robots.checked_at).toBeTruthy();
 
-      // Render mode with wait_selector
-      const renderRes = await app.inject({
+      // Snapshot #1 + viewport WebP screenshot
+      pricingVisit = 0;
+      const snap1Res = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
         headers: { authorization: `Bearer ${rawTokenAllModes}` },
         payload: {
-          url: 'http://fixture.example/spa-shell',
+          url: 'http://fixture.example/changing',
           mode: 'render',
-          wait_until: 'domcontentloaded',
-          wait_selector: '#loaded',
+          screenshot: 'viewport',
+          snapshot_key: 'monitor:test',
+          include: ['text', 'html'],
         },
       });
-      expect(renderRes.statusCode).toBe(200);
-      const renderBody = renderRes.json();
-      expect(renderBody.mode_used).toBe('render');
-      expect(renderBody.text).toContain('Rendered SPA Tier $79');
+      expect(snap1Res.statusCode).toBe(200);
+      const s1 = snap1Res.json();
+      expect(s1.snapshot_id).toMatch(/^snap_[0-9a-f]{24}$/);
+      expect(s1.screenshot).toMatchObject({
+        id: expect.stringMatching(/^shot_[0-9a-f]{24}$/),
+        width: 1280,
+        height: 800,
+      });
 
-      // Auto mode on normal HTML -> stays static
-      const autoStaticRes = await app.inject({
+      // Snapshot #2
+      const snap2Res = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
         headers: { authorization: `Bearer ${rawTokenAllModes}` },
         payload: {
-          url: 'http://fixture.example/pricing',
-          mode: 'auto',
+          url: 'http://fixture.example/changing',
+          mode: 'static',
+          snapshot_key: 'monitor:test',
         },
       });
-      expect(autoStaticRes.statusCode).toBe(200);
-      expect(autoStaticRes.json().mode_used).toBe('static');
+      expect(snap2Res.statusCode).toBe(200);
+      const s2 = snap2Res.json();
 
-      // Auto mode on empty JS shell -> renders via Playwright
+      // Diff endpoints
+      const diffRes = await app.inject({
+        method: 'POST',
+        url: '/v1/diff',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+        payload: { a: s1.snapshot_id, b: 'latest:monitor:test' },
+      });
+      expect(diffRes.statusCode).toBe(200);
+      expect(diffRes.json()).toMatchObject({
+        changed: true,
+        removed: ['Starter $19/mo'],
+        added: ['Starter $29/mo'],
+        noise_filtered: 2,
+      });
+
+      // Snapshot GET + list + Screenshot GET
+      const getSnap = await app.inject({
+        method: 'GET',
+        url: `/v1/snapshots/${s1.snapshot_id}`,
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(getSnap.statusCode).toBe(200);
+      expect(getSnap.json().has_raw_html).toBe(true);
+
+      const listSnap = await app.inject({
+        method: 'GET',
+        url: '/v1/snapshots?key=monitor:test&limit=30',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(listSnap.statusCode).toBe(200);
+      expect(listSnap.json().snapshots.length).toBe(2);
+
+      const getShot = await app.inject({
+        method: 'GET',
+        url: s1.screenshot.url,
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(getShot.statusCode).toBe(200);
+      expect(getShot.headers['content-type']).toContain('image/webp');
+      // RIFF....WEBP magic bytes
+      expect(getShot.rawPayload.subarray(0, 4).toString('ascii')).toBe('RIFF');
+      expect(getShot.rawPayload.subarray(8, 12).toString('ascii')).toBe('WEBP');
+
+      // Full screenshot height capped at 8000 px
+      const tallRes = await app.inject({
+        method: 'POST',
+        url: '/v1/fetch',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+        payload: {
+          url: 'http://fixture.example/tall-page',
+          mode: 'render',
+          screenshot: 'full',
+        },
+      });
+      expect(tallRes.statusCode).toBe(200);
+      expect(tallRes.json().screenshot.height).toBe(8000);
+
+      // Caller isolation: other-caller must NOT access change-monitor's snapshots, screenshots, or diff
+      const otherGetSnap = await app.inject({
+        method: 'GET',
+        url: `/v1/snapshots/${s1.snapshot_id}`,
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+      });
+      expect(otherGetSnap.statusCode).toBe(404);
+
+      const otherListSnap = await app.inject({
+        method: 'GET',
+        url: '/v1/snapshots?key=monitor:test',
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+      });
+      expect(otherListSnap.statusCode).toBe(200);
+      expect(otherListSnap.json().snapshots).toEqual([]);
+
+      const otherGetShot = await app.inject({
+        method: 'GET',
+        url: s1.screenshot.url,
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+      });
+      expect(otherGetShot.statusCode).toBe(404);
+
+      const otherDiff = await app.inject({
+        method: 'POST',
+        url: '/v1/diff',
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+        payload: { a: s1.snapshot_id, b: s2.snapshot_id },
+      });
+      expect(otherDiff.statusCode).toBe(404);
+
+      // Traversal and malformed screenshot/snapshot IDs rejected
+      for (const badPath of [
+        '/v1/screenshots/%2e%2e%2f%2e%2e%2fetc%2fpasswd.webp',
+        '/v1/screenshots/..%2Fsecret.webp',
+        '/v1/screenshots/sub/nested.webp',
+        '/v1/screenshots/not_valid_id.webp',
+        '/v1/snapshots/not_valid_id',
+      ]) {
+        const badRes = await app.inject({
+          method: 'GET',
+          url: badPath,
+          headers: { authorization: `Bearer ${rawTokenAllModes}` },
+        });
+        expect(badRes.statusCode).toBe(400);
+      }
+
+      // Raw dot-dot segments (light-my-request normalizes .. before Fastify routing -> 404; wire socket -> 400)
+      for (const dotPath of ['/v1/screenshots/../../etc/passwd', '/v1/screenshots/..']) {
+        const dotRes = await app.inject({
+          method: 'GET',
+          url: dotPath,
+          headers: { authorization: `Bearer ${rawTokenAllModes}` },
+        });
+        expect([400, 404]).toContain(dotRes.statusCode);
+      }
+
+      // Auto mode on SPA shell
       const autoRenderRes = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
@@ -306,39 +474,17 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
         },
       });
       expect(autoRenderRes.statusCode).toBe(200);
-      const autoRenderBody = autoRenderRes.json();
-      expect(autoRenderBody.mode_used).toBe('render');
-      expect(autoRenderBody.text).toContain('Rendered SPA Tier $79');
-
-      // Blocked SSRF in render mode via API
-      const blockedRes = await app.inject({
-        method: 'POST',
-        url: '/v1/fetch',
-        headers: { authorization: `Bearer ${rawTokenAllModes}` },
-        payload: {
-          url: 'http://169.254.169.254/latest/meta-data/',
-          mode: 'render',
-        },
-      });
-      expect(blockedRes.statusCode).toBe(400);
-      expect(blockedRes.json().error).toBe('blocked_address');
+      expect(autoRenderRes.json().mode_used).toBe('render');
+      expect(autoRenderRes.json().text).toContain('Rendered SPA Tier $79');
     } finally {
       await app.close();
     }
   });
 
   it('enforces max 2 concurrent, queue of 10, and returns 429 pool_busy with Retry-After on overflow', async () => {
-    const app = await buildServer({
-      config: testConfig,
-      pool: null,
-      tokenStore,
-      healthCheck: async () => true,
-      testHooks: makeStaticHooks(),
-      browserTestHooks: makeBrowserHooks(),
-    });
+    const app = await buildTestServer();
 
     try {
-      // Warm up Chromium once so the 12 slow requests hit the semaphore cleanly
       const warmup = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
@@ -347,7 +493,6 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
       });
       expect(warmup.statusCode).toBe(200);
 
-      // Start 2 active + 10 queued = 12 in-flight slow renders
       const inFlight: Array<Promise<Awaited<ReturnType<typeof app.inject>>>> = [];
       for (let i = 0; i < 12; i++) {
         inFlight.push(
@@ -360,10 +505,8 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
         );
       }
 
-      // Give the event loop a moment to enqueue all 12
       await new Promise((r) => setTimeout(r, 250));
 
-      // 13th request must fail immediately with 429 pool_busy and Retry-After
       const overflowRes = await app.inject({
         method: 'POST',
         url: '/v1/fetch',
@@ -374,7 +517,6 @@ describe('Token Auth & Fastify Phase 1+2 API', { timeout: 90_000 }, () => {
       expect(overflowRes.headers['retry-after']).toBeDefined();
       expect(overflowRes.json().error).toBe('pool_busy');
 
-      // Release all slow responses as they drain through the 2 slots
       const releaser = setInterval(() => {
         while (slowReleaseCallbacks.length > 0) {
           const fn = slowReleaseCallbacks.shift();

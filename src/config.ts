@@ -14,6 +14,10 @@ export interface AppConfig {
   browserMaxQueue: number;
   browserRecyclePages: number;
   browserRecycleMinutes: number;
+  shotsDir: string;
+  shotsMaxBytes: number;
+  domainMinIntervalMs: number;
+  robotsCacheTtlMs: number;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
@@ -22,7 +26,8 @@ function parsePositiveInt(raw: string | undefined, fallback: number, name: strin
   }
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`Invalid positive integer for ${name}: ${raw}`);
+    // Do not echo the raw env value in the error message.
+    throw new Error(`Invalid positive integer for ${name}`);
   }
   return parsed;
 }
@@ -87,6 +92,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env['BROWSER_RECYCLE_MINUTES'],
       30,
       'BROWSER_RECYCLE_MINUTES',
+    ),
+    shotsDir: env['SHOTS_DIR']?.trim() || '/data/shots',
+    shotsMaxBytes: parsePositiveInt(
+      env['SHOTS_MAX_BYTES'],
+      5 * 1024 * 1024 * 1024,
+      'SHOTS_MAX_BYTES',
+    ),
+    domainMinIntervalMs: parsePositiveInt(
+      env['DOMAIN_MIN_INTERVAL_MS'],
+      2_000,
+      'DOMAIN_MIN_INTERVAL_MS',
+    ),
+    robotsCacheTtlMs: parsePositiveInt(
+      env['ROBOTS_CACHE_TTL_MS'],
+      24 * 60 * 60 * 1000,
+      'ROBOTS_CACHE_TTL_MS',
     ),
   };
 }

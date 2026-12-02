@@ -10,6 +10,9 @@ import {
   type FetchErrorCode,
   type IncludeField,
 } from './extract.js';
+import { filterNoise } from './noise.js';
+import type { DomainRateLimiter } from './rate-limit.js';
+import { isDenylistedHostname, type RobotsChecker } from './robots.js';
 import {
   SsrfError,
   systemDnsLookup,
@@ -27,6 +30,8 @@ export interface SafeFetchRequest {
   timeoutMs?: number;
   userAgent: string;
   maxDecompressedBytes?: number;
+  robotsChecker?: RobotsChecker;
+  rateLimiter?: DomainRateLimiter;
 }
 
 export interface InternalStaticResult {
@@ -210,11 +215,7 @@ async function readStreamWithCaps(
 
 /**
  * Safe static HTTP/HTTPS fetcher with Layer 1 SSRF protection, pinned DNS,
- * manual redirect re-vetting (max 5 hops), and byte/time limits.
- *
- * TODO (Phase 3): Enforce robots.txt compliance (24h cache, no override) and
- * global per-domain rate limiting (1 req / 2s + Crawl-delay) before fetching.
- * Until Phase 3 is implemented, demos must target only the local fixture server.
+ * manual redirect re-vetting (max 5 hops, including robots.txt per hop), and byte/time limits.
  */
 export async function safeFetchStatic(
   request: SafeFetchRequest,
@@ -235,6 +236,21 @@ export async function safeFetchStatic(
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (hop > 0 && request.robotsChecker) {
+        try {
+          const hopHost = new URL(currentUrl).hostname;
+          if (isDenylistedHostname(hopHost)) {
+            throw new FetchServiceError(
+              'robots_disallowed',
+              `Domain is on the hard denylist: ${hopHost}`,
+              403,
+            );
+          }
+        } catch (err) {
+          if (err instanceof FetchServiceError) throw err;
+        }
+      }
+
       let vetted: VettedTarget;
       try {
         vetted = await vetUrl(currentUrl, dnsLookup);
@@ -245,6 +261,14 @@ export async function safeFetchStatic(
         throw err;
       }
       totalDnsMs += vetted.dnsMs;
+
+      if (hop > 0 && request.robotsChecker) {
+        const hopRobots = await request.robotsChecker.checkUrl(currentUrl);
+        if (request.rateLimiter) {
+          const remainingMs = timeoutMs - Math.round(performance.now() - totalStart);
+          await request.rateLimiter.acquire(vetted.hostname, hopRobots.crawlDelayMs, remainingMs);
+        }
+      }
 
       const ownDispatcher = !testHooks?.createDispatcher;
       const dispatcher = testHooks?.createDispatcher
@@ -305,6 +329,10 @@ export async function safeFetchStatic(
           controller.signal,
         );
 
+        if (headers['retry-after'] && (response.statusCode === 429 || response.statusCode === 503)) {
+          request.rateLimiter?.recordRetryAfter(vetted.hostname, headers['retry-after']);
+        }
+
         const bodyText = bodyBuffer.toString('utf8');
         if (isBotChallengeResponse(response.statusCode, headers, bodyText)) {
           throw new FetchServiceError(
@@ -319,6 +347,7 @@ export async function safeFetchStatic(
         includeSet.add('text');
 
         const extracted = extractContent(bodyText, contentType, includeSet);
+        const { cleanText } = filterNoise(extracted.text);
         const totalMs = Math.round(performance.now() - totalStart);
         const id = `ftc_${crypto.randomBytes(12).toString('hex')}`;
 
@@ -352,7 +381,7 @@ export async function safeFetchStatic(
           ...(extracted.links !== undefined ? { links: extracted.links } : {}),
           ...(extracted.meta !== undefined ? { meta: extracted.meta } : {}),
           content_hash: sha256Prefixed(bodyBuffer),
-          text_hash: sha256Prefixed(extracted.text),
+          text_hash: sha256Prefixed(cleanText),
           internal,
         };
       } catch (err) {

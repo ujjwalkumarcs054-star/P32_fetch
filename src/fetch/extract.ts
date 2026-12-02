@@ -114,10 +114,19 @@ export function extractContent(
     }
 
     $('script, style, noscript').remove();
+    $('br, hr').replaceWith('\n');
+    $(
+      'h1, h2, h3, h4, h5, h6, p, div, li, tr, section, article, header, footer, nav, blockquote, pre, aside, main, dt, dd, figcaption',
+    ).each((_, el) => {
+      $(el).before('\n').after('\n');
+    });
+    $('td, th').each((_, el) => {
+      $(el).after(' ');
+    });
     extractedText = $('body').text() || $.root().text();
     extractedText = extractedText
       .split(/\r?\n/)
-      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
       .filter((line) => line.length > 0)
       .join('\n');
   }

@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import { createPool } from '../src/shared/db.js';
 import { generateRawToken, hashToken, type FetchMode } from '../src/shared/auth.js';
+import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 const CALLER_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const VALID_MODES = new Set<FetchMode>(['static', 'render', 'auto']);
@@ -95,6 +96,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Failed to create token:', err instanceof Error ? err.message : err);
+  console.error('Failed to create token:', sanitizeErrorMessage(err));
   process.exit(1);
 });

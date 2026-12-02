@@ -23,7 +23,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder --chown=pwuser:pwuser /app/dist ./dist
 COPY --chown=pwuser:pwuser migrations ./migrations
-RUN chown -R pwuser:pwuser /app
+RUN mkdir -p /data/shots && chown -R pwuser:pwuser /app /data/shots
 
 USER pwuser
 EXPOSE 3000

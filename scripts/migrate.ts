@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { createPool, runMigrations } from '../src/shared/db.js';
+import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -25,6 +26,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Migration failed:', err instanceof Error ? err.message : err);
+  console.error('Migration failed:', sanitizeErrorMessage(err));
   process.exit(1);
 });

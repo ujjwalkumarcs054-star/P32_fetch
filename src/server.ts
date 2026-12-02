@@ -5,10 +5,23 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { loadConfig, type AppConfig } from './config.js';
 import { BrowserPool, type BrowserPoolTestHooks } from './fetch/browser-pool.js';
+import {
+  createMemoryUsageLimiter,
+  createPgUsageLimiter,
+  DomainRateLimiter,
+  type UsageLimiter,
+} from './fetch/rate-limit.js';
+import { RobotsChecker } from './fetch/robots.js';
 import { registerFetchRoutes } from './fetch/routes.js';
-import type { SafeFetchTestHooks } from './fetch/safe-fetch.js';
+import { safeFetchStatic, type SafeFetchTestHooks } from './fetch/safe-fetch.js';
+import {
+  createMemorySnapshotStore,
+  createPgSnapshotStore,
+  type SnapshotStore,
+} from './fetch/storage.js';
 import { createPgTokenStore, type TokenStore } from './shared/auth.js';
 import { createPool, healthCheckDb, runMigrations } from './shared/db.js';
+import { sanitizeErrorMessage } from './shared/sanitize.js';
 
 export interface BuildServerOptions {
   config: AppConfig;
@@ -18,14 +31,22 @@ export interface BuildServerOptions {
   testHooks?: SafeFetchTestHooks;
   browserTestHooks?: BrowserPoolTestHooks;
   browserPool?: BrowserPool;
+  robotsChecker?: RobotsChecker;
+  rateLimiter?: DomainRateLimiter;
+  usageLimiter?: UsageLimiter;
+  snapshotStore?: SnapshotStore;
 }
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: options.config.logLevel,
-      // Never log caller bearer tokens
-      redact: ['req.headers.authorization'],
+      // Never log caller bearer tokens, cookies, or proxy credentials
+      redact: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["proxy-authorization"]',
+      ],
     },
   });
 
@@ -37,6 +58,29 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     options.healthCheck ??
     (options.pool ? () => healthCheckDb(options.pool!) : async () => true);
 
+  const robotsChecker =
+    options.robotsChecker ??
+    new RobotsChecker({
+      userAgent: options.config.userAgent,
+      positiveTtlMs: options.config.robotsCacheTtlMs,
+      ...(options.testHooks ? { testHooks: options.testHooks } : {}),
+    });
+
+  const rateLimiter =
+    options.rateLimiter ??
+    new DomainRateLimiter({
+      minIntervalMs: options.config.domainMinIntervalMs,
+      maxSleepMs: 2_000,
+    });
+
+  const usageLimiter =
+    options.usageLimiter ??
+    (options.pool ? createPgUsageLimiter(options.pool) : createMemoryUsageLimiter());
+
+  const snapshotStore =
+    options.snapshotStore ??
+    (options.pool ? createPgSnapshotStore(options.pool) : createMemorySnapshotStore());
+
   const ownsBrowserPool = !options.browserPool;
   const browserPool =
     options.browserPool ??
@@ -47,6 +91,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
       maxRenderTimeoutMs: options.config.maxTimeoutMs,
       recyclePages: options.config.browserRecyclePages,
       recycleMs: options.config.browserRecycleMinutes * 60 * 1000,
+      robotsChecker,
       ...(options.browserTestHooks ? { testHooks: options.browserTestHooks } : {}),
     });
 
@@ -69,6 +114,10 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     pool: options.pool,
     tokenStore,
     browserPool,
+    robotsChecker,
+    rateLimiter,
+    usageLimiter,
+    snapshotStore,
     ...(options.testHooks ? { testHooks: options.testHooks } : {}),
   });
 
@@ -103,7 +152,7 @@ async function start(): Promise<void> {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   start().catch((err) => {
-    console.error('Failed to start server:', err instanceof Error ? err.message : err);
+    console.error('Failed to start server:', sanitizeErrorMessage(err));
     process.exit(1);
   });
 }

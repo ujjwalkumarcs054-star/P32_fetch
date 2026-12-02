@@ -5,6 +5,7 @@ import { Agent } from 'undici';
 import type { AppConfig } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
+import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 const COMPOSE_BASE = 'http://127.0.0.1:3000';
 
@@ -118,6 +119,10 @@ async function main(): Promise<void> {
     browserMaxQueue: 10,
     browserRecyclePages: 200,
     browserRecycleMinutes: 30,
+    shotsDir: '/tmp/phase1-unused',
+    shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+    domainMinIntervalMs: 50,
+    robotsCacheTtlMs: 86_400_000,
   };
 
   const app = await buildServer({
@@ -165,6 +170,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Demo failed:', err);
+  console.error('Demo failed:', sanitizeErrorMessage(err));
   process.exit(1);
 });

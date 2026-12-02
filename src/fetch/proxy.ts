@@ -1,6 +1,8 @@
 import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
+import { FetchServiceError } from './extract.js';
+import { isDenylistedHostname, type RobotsChecker } from './robots.js';
 import { SsrfError, systemDnsLookup, vetUrl, type DnsLookupFn, type VettedTarget } from './ssrf.js';
 
 export interface BlockedProxyEvent {
@@ -14,6 +16,10 @@ export interface FilteringProxyTestHooks {
   dnsLookup?: DnsLookupFn;
   connectOverride?: (vetted: VettedTarget) => { host: string; port: number };
   onBlocked?: (event: BlockedProxyEvent) => void;
+}
+
+export interface FilteringProxyOptions extends FilteringProxyTestHooks {
+  robotsChecker?: RobotsChecker;
 }
 
 export interface FilteringProxy {
@@ -96,7 +102,7 @@ function sanitizeOutgoingHeaders(
  * and pins upstream sockets directly to the vetted IP so Chromium never resolves DNS.
  */
 export async function startFilteringProxy(
-  testHooks?: FilteringProxyTestHooks,
+  testHooks?: FilteringProxyOptions,
 ): Promise<FilteringProxy> {
   const dnsLookup = testHooks?.dnsLookup ?? systemDnsLookup;
   const activeSockets = new Set<net.Socket>();
@@ -132,6 +138,38 @@ export async function startFilteringProxy(
         res.writeHead(403, { 'content-type': 'application/json', connection: 'close' });
         res.end(JSON.stringify({ error: code, message }));
         return;
+      }
+
+      if (isDenylistedHostname(vetted.hostname)) {
+        const message = `Domain is on the hard denylist: ${vetted.hostname}`;
+        testHooks?.onBlocked?.({
+          url: targetUrl,
+          method: req.method ?? 'GET',
+          code: 'robots_disallowed',
+          message,
+        });
+        res.writeHead(403, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ error: 'robots_disallowed', message }));
+        return;
+      }
+
+      const acceptHeader = typeof req.headers['accept'] === 'string' ? req.headers['accept'] : '';
+      if (testHooks?.robotsChecker && acceptHeader.includes('text/html')) {
+        try {
+          await testHooks.robotsChecker.checkUrl(targetUrl);
+        } catch (err) {
+          const code = err instanceof FetchServiceError ? err.code : 'robots_disallowed';
+          const message = err instanceof Error ? err.message : 'Disallowed by robots.txt';
+          testHooks?.onBlocked?.({
+            url: targetUrl,
+            method: req.method ?? 'GET',
+            code,
+            message,
+          });
+          res.writeHead(403, { 'content-type': 'application/json', connection: 'close' });
+          res.end(JSON.stringify({ error: code, message }));
+          return;
+        }
       }
 
       const override = testHooks?.connectOverride?.(vetted);
@@ -215,6 +253,18 @@ export async function startFilteringProxy(
           method: 'CONNECT',
           code,
           message,
+        });
+        clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        clientSocket.destroy();
+        return;
+      }
+
+      if (isDenylistedHostname(vetted.hostname)) {
+        testHooks?.onBlocked?.({
+          url: `https://${authority}`,
+          method: 'CONNECT',
+          code: 'robots_disallowed',
+          message: `Domain is on the hard denylist: ${vetted.hostname}`,
         });
         clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         clientSocket.destroy();

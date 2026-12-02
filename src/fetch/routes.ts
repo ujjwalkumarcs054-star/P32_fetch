@@ -3,9 +3,24 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import type { AppConfig } from '../config.js';
 import { makeAuthHook, type FetchMode, type TokenStore } from '../shared/auth.js';
-import type { BrowserPool, RenderResult, WaitUntilOption } from './browser-pool.js';
+import { sanitizeErrorMessage } from '../shared/sanitize.js';
+import type {
+  BrowserPool,
+  RenderResult,
+  ScreenshotOption,
+  WaitUntilOption,
+} from './browser-pool.js';
+import { diffTexts } from './diff.js';
 import { FetchServiceError, isEmptyJsShell, type IncludeField } from './extract.js';
+import type { DomainRateLimiter, UsageLimiter } from './rate-limit.js';
+import type { RobotsChecker } from './robots.js';
 import { safeFetchStatic, type SafeFetchResult, type SafeFetchTestHooks } from './safe-fetch.js';
+import {
+  createMemorySnapshotStore,
+  SHOT_ID_RE,
+  type ScreenshotMeta,
+  type SnapshotStore,
+} from './storage.js';
 
 interface FetchBody {
   url?: unknown;
@@ -19,17 +34,27 @@ interface FetchBody {
   snapshot_key?: unknown;
 }
 
+interface DiffBody {
+  a?: unknown;
+  b?: unknown;
+}
+
 export interface FetchRouteDeps {
   config: AppConfig;
   pool: Pool | null;
   tokenStore: TokenStore;
   browserPool: BrowserPool;
+  robotsChecker: RobotsChecker;
+  rateLimiter: DomainRateLimiter;
+  usageLimiter: UsageLimiter;
+  snapshotStore?: SnapshotStore;
   testHooks?: SafeFetchTestHooks;
 }
 
 const VALID_MODES = new Set<FetchMode>(['static', 'render', 'auto']);
 const VALID_WAIT_UNTIL = new Set<WaitUntilOption>(['domcontentloaded', 'load', 'networkidle']);
 const VALID_INCLUDES = new Set<IncludeField>(['text', 'html', 'links', 'meta']);
+const VALID_SCREENSHOTS = new Set<ScreenshotOption>(['none', 'viewport', 'full']);
 
 async function logFetchAttempt(
   pool: Pool | null,
@@ -79,9 +104,19 @@ export async function registerFetchRoutes(
   deps: FetchRouteDeps,
 ): Promise<void> {
   const requireAuth = makeAuthHook(deps.tokenStore);
+  const snapshotStore = deps.snapshotStore ?? createMemorySnapshotStore();
 
-  // TODO (Phase 3): robots.txt enforcement and per-domain rate limiting are not yet wired.
-  // Until Phase 3 is implemented, only demo POST /v1/fetch against the local fixture server.
+  app.addHook('onRequest', async (request, reply) => {
+    const rawUrl = request.raw.url ?? '';
+    const rawPath = rawUrl.split('?')[0] ?? '';
+    if (
+      rawPath.startsWith('/v1/') &&
+      (rawPath.includes('..') || /%2e%2e/i.test(rawPath))
+    ) {
+      return reply.code(400).send({ error: 'render_failed', message: 'Invalid path traversal' });
+    }
+  });
+
   app.post<{ Body: FetchBody }>(
     '/v1/fetch',
     { preHandler: requireAuth },
@@ -137,6 +172,42 @@ export async function registerFetchRoutes(
         waitSelector = body.wait_selector;
       }
 
+      let screenshotOpt: ScreenshotOption = 'none';
+      if (body.screenshot !== undefined) {
+        if (
+          typeof body.screenshot !== 'string' ||
+          !VALID_SCREENSHOTS.has(body.screenshot as ScreenshotOption)
+        ) {
+          return reply.code(400).send({
+            error: 'render_failed',
+            message: 'Field "screenshot" must be one of: none, viewport, full',
+          });
+        }
+        screenshotOpt = body.screenshot as ScreenshotOption;
+      }
+
+      if (mode === 'static' && screenshotOpt !== 'none') {
+        return reply.code(400).send({
+          error: 'render_failed',
+          message: 'Screenshots require mode "render" or "auto"',
+        });
+      }
+
+      let snapshotKey: string | undefined;
+      if (body.snapshot_key !== undefined && body.snapshot_key !== null) {
+        if (
+          typeof body.snapshot_key !== 'string' ||
+          body.snapshot_key.trim() === '' ||
+          body.snapshot_key.length > 128
+        ) {
+          return reply.code(400).send({
+            error: 'render_failed',
+            message: 'Field "snapshot_key" must be a non-empty string (max 128 chars)',
+          });
+        }
+        snapshotKey = body.snapshot_key.trim();
+      }
+
       let include: IncludeField[] = ['text'];
       if (body.include !== undefined) {
         if (
@@ -185,41 +256,65 @@ export async function registerFetchRoutes(
       }
 
       const startTime = performance.now();
+      let targetHostname = '';
       try {
-        let result: SafeFetchResult | RenderResult;
+        // 1. Per-caller RPM limit (Postgres-backed)
+        await deps.usageLimiter.consumeRequest(caller.callerName, caller.requestsPerMinute);
 
+        // 2. robots.txt + hard denylist check (never bypasses; fails closed)
+        const parsedTarget = new URL(body.url);
+        targetHostname = parsedTarget.hostname;
+        const robotsResult = await deps.robotsChecker.checkUrl(body.url);
+
+        // 3. Per-domain global politeness (sleeps up to 2s BEFORE acquiring any browser slot, counted against timeoutMs)
+        const { waitedMs } = await deps.rateLimiter.acquire(
+          targetHostname,
+          robotsResult.crawlDelayMs,
+          timeoutMs,
+        );
+        const remainingTimeoutMs = Math.max(1, timeoutMs - waitedMs);
+
+        let result: SafeFetchResult | RenderResult;
         if (mode === 'static') {
           result = await safeFetchStatic(
             {
               url: body.url,
               include,
               maxBytes: requestedMaxBytes,
-              timeoutMs,
+              timeoutMs: remainingTimeoutMs,
               userAgent: deps.config.userAgent,
               maxDecompressedBytes: deps.config.maxDecompressedBytes,
+              robotsChecker: deps.robotsChecker,
+              rateLimiter: deps.rateLimiter,
             },
             deps.testHooks,
           );
         } else if (mode === 'render') {
+          await deps.usageLimiter.consumeRender(caller.callerName, caller.renderBudgetPerDay);
           result = await deps.browserPool.render({
             url: body.url,
             waitUntil,
             ...(waitSelector !== undefined ? { waitSelector } : {}),
             include,
+            screenshot: screenshotOpt,
             maxBytes: requestedMaxBytes,
-            timeoutMs,
+            timeoutMs: remainingTimeoutMs,
             userAgent: deps.config.userAgent,
+            robotsChecker: deps.robotsChecker,
+            rateLimiter: deps.rateLimiter,
           });
         } else {
-          // auto = static first, render if body is an empty JS shell
+          // auto = static first, render if body is an empty JS shell (or screenshot explicitly requested)
           const staticRes = await safeFetchStatic(
             {
               url: body.url,
               include,
               maxBytes: requestedMaxBytes,
-              timeoutMs: Math.min(timeoutMs, deps.config.defaultTimeoutMs),
+              timeoutMs: Math.min(remainingTimeoutMs, deps.config.defaultTimeoutMs),
               userAgent: deps.config.userAgent,
               maxDecompressedBytes: deps.config.maxDecompressedBytes,
+              robotsChecker: deps.robotsChecker,
+              rateLimiter: deps.rateLimiter,
             },
             deps.testHooks,
           );
@@ -228,28 +323,70 @@ export async function registerFetchRoutes(
             staticRes.content_type.includes('text/html') ||
             staticRes.content_type.includes('application/xhtml+xml');
 
-          if (
-            isHtml &&
-            staticRes.status >= 200 &&
-            staticRes.status < 400 &&
-            isEmptyJsShell(staticRes.internal.body, staticRes.text)
-          ) {
-            const renderTimeoutMs =
-              body.timeout_ms !== undefined
-                ? timeoutMs
-                : deps.config.renderDefaultTimeoutMs;
+          const needsRender =
+            screenshotOpt !== 'none' ||
+            (isHtml &&
+              staticRes.status >= 200 &&
+              staticRes.status < 400 &&
+              isEmptyJsShell(staticRes.internal.body, staticRes.text));
+
+          if (needsRender) {
+            const elapsedMs = Math.round(performance.now() - startTime);
+            const autoRenderTimeout = Math.max(
+              1,
+              (body.timeout_ms !== undefined ? timeoutMs : deps.config.renderDefaultTimeoutMs) -
+                elapsedMs,
+            );
+            await deps.usageLimiter.consumeRender(caller.callerName, caller.renderBudgetPerDay);
             result = await deps.browserPool.render({
               url: body.url,
               waitUntil,
               ...(waitSelector !== undefined ? { waitSelector } : {}),
               include,
+              screenshot: screenshotOpt,
               maxBytes: requestedMaxBytes,
-              timeoutMs: renderTimeoutMs,
+              timeoutMs: autoRenderTimeout,
               userAgent: deps.config.userAgent,
+              robotsChecker: deps.robotsChecker,
+              rateLimiter: deps.rateLimiter,
             });
           } else {
             result = staticRes;
           }
+        }
+
+        let screenshotMeta: ScreenshotMeta | null = null;
+        if (result.mode_used === 'render' && result.screenshotBuffer) {
+          screenshotMeta = await snapshotStore.saveScreenshot({
+            callerName: caller.callerName,
+            buffer: result.screenshotBuffer.buffer,
+            width: result.screenshotBuffer.width,
+            height: result.screenshotBuffer.height,
+            shotsDir: deps.config.shotsDir,
+          });
+        }
+
+        let snapshotId: string | null = null;
+        if (snapshotKey) {
+          const headers =
+            result.mode_used === 'static' ? result.internal.headers : result.headers;
+          const saved = await snapshotStore.saveSnapshot({
+            fetchId: result.id,
+            snapshotKey,
+            callerName: caller.callerName,
+            url: result.requested_url,
+            finalUrl: result.final_url,
+            status: result.status,
+            title: result.title,
+            text: result.text,
+            headers,
+            contentHash: result.content_hash,
+            textHash: result.text_hash,
+            // Raw HTML stored ONLY if requested with a snapshot_key (7-day retention)
+            rawHtml: include.includes('html') ? result.html : null,
+            screenshotId: screenshotMeta?.id ?? null,
+          });
+          snapshotId = saved.id;
         }
 
         await logFetchAttempt(deps.pool, {
@@ -288,19 +425,43 @@ export async function registerFetchRoutes(
           ...(result.meta !== undefined ? { meta: result.meta } : {}),
           content_hash: result.content_hash,
           text_hash: result.text_hash,
-          robots: { allowed: true, checked_at: null },
-          screenshot: null,
-          snapshot_id: null,
+          robots: { allowed: true, checked_at: robotsResult.checked_at },
+          screenshot: screenshotMeta
+            ? {
+                id: screenshotMeta.id,
+                url: screenshotMeta.url,
+                width: screenshotMeta.width,
+                height: screenshotMeta.height,
+              }
+            : null,
+          snapshot_id: snapshotId,
           lander: null,
         });
       } catch (err) {
         const totalMs = Math.round(performance.now() - startTime);
-        const errorCode = err instanceof FetchServiceError ? err.code : 'render_failed';
-        const httpStatus = err instanceof FetchServiceError ? err.httpStatus : 500;
-        const message = err instanceof Error ? err.message : 'Unexpected fetch error';
+        const errorCode =
+          err instanceof FetchServiceError
+            ? err.code
+            : err instanceof TypeError
+              ? 'bad_scheme'
+              : 'render_failed';
+        const httpStatus =
+          err instanceof FetchServiceError
+            ? err.httpStatus
+            : err instanceof TypeError
+              ? 400
+              : 500;
+        const message = sanitizeErrorMessage(err);
 
         if (err instanceof FetchServiceError && err.retryAfterSeconds !== undefined) {
           void reply.header('Retry-After', String(err.retryAfterSeconds));
+        }
+
+        if (errorCode === 'robots_disallowed' || errorCode === 'rate_limited') {
+          request.log.warn(
+            { callerName: caller.callerName, hostname: targetHostname, errorCode },
+            'Fetch blocked by politeness/robots policy',
+          );
         }
 
         await logFetchAttempt(deps.pool, {
@@ -324,6 +485,119 @@ export async function registerFetchRoutes(
           error: errorCode,
           message,
         });
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/v1/snapshots/:id',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      try {
+        const snap = await snapshotStore.getSnapshotById(
+          request.params.id,
+          request.caller!.callerName,
+        );
+        if (!snap) {
+          return reply.code(404).send({ error: 'not_found', message: 'Snapshot not found' });
+        }
+        return reply.code(200).send(snap);
+      } catch (err) {
+        if (err instanceof FetchServiceError) {
+          return reply.code(err.httpStatus).send({ error: err.code, message: err.message });
+        }
+        return reply.code(500).send({ error: 'render_failed', message: sanitizeErrorMessage(err) });
+      }
+    },
+  );
+
+  app.get<{ Querystring: { key?: string; limit?: string } }>(
+    '/v1/snapshots',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const key = request.query.key?.trim();
+      if (!key) {
+        return reply.code(400).send({
+          error: 'render_failed',
+          message: 'Query parameter "key" is required',
+        });
+      }
+      const parsedLimit = request.query.limit ? Number.parseInt(request.query.limit, 10) : 30;
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 30;
+      const items = await snapshotStore.listSnapshotsByKey(key, request.caller!.callerName, limit);
+      return reply.code(200).send({ key, snapshots: items });
+    },
+  );
+
+  app.get<{ Params: { filename: string } }>(
+    '/v1/screenshots/:filename',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const filename = request.params.filename;
+      if (!filename.endsWith('.webp')) {
+        return reply.code(400).send({ error: 'render_failed', message: 'Invalid screenshot id' });
+      }
+      const shotId = filename.slice(0, -'.webp'.length);
+      if (!SHOT_ID_RE.test(shotId)) {
+        return reply.code(400).send({ error: 'render_failed', message: 'Invalid screenshot id' });
+      }
+      const bytes = await snapshotStore.readScreenshotForCaller(
+        shotId,
+        request.caller!.callerName,
+        deps.config.shotsDir,
+      );
+      if (!bytes) {
+        return reply.code(404).send({ error: 'not_found', message: 'Screenshot not found' });
+      }
+      return reply.code(200).type('image/webp').send(bytes);
+    },
+  );
+
+  app.get(
+    '/v1/screenshots/*',
+    { preHandler: requireAuth },
+    async (_request, reply) => {
+      return reply.code(400).send({ error: 'render_failed', message: 'Invalid screenshot id' });
+    },
+  );
+
+  app.post<{ Body: DiffBody }>(
+    '/v1/diff',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { a, b } = request.body ?? {};
+      if (typeof a !== 'string' || !a.trim() || typeof b !== 'string' || !b.trim()) {
+        return reply.code(400).send({
+          error: 'render_failed',
+          message: 'Fields "a" and "b" must be non-empty snapshot references',
+        });
+      }
+
+      const callerName = request.caller!.callerName;
+      try {
+        const snapA = await snapshotStore.getSnapshotById(a.trim(), callerName);
+        if (!snapA) {
+          return reply.code(404).send({ error: 'not_found', message: 'Snapshot "a" not found' });
+        }
+
+        const bTrimmed = b.trim();
+        const snapB = bTrimmed.startsWith('latest:')
+          ? await snapshotStore.getLatestSnapshotByKey(
+              bTrimmed.slice('latest:'.length),
+              callerName,
+            )
+          : await snapshotStore.getSnapshotById(bTrimmed, callerName);
+
+        if (!snapB) {
+          return reply.code(404).send({ error: 'not_found', message: 'Snapshot "b" not found' });
+        }
+
+        return reply.code(200).send(diffTexts(snapA.text, snapB.text));
+      } catch (err) {
+        if (err instanceof FetchServiceError) {
+          return reply.code(err.httpStatus).send({ error: err.code, message: err.message });
+        }
+        return reply.code(500).send({ error: 'render_failed', message: sanitizeErrorMessage(err) });
       }
     },
   );

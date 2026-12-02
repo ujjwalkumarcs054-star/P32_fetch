@@ -6,6 +6,7 @@ import type { AppConfig } from '../src/config.js';
 import type { BlockedProxyEvent } from '../src/fetch/proxy.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
+import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 const COMPOSE_BASE = 'http://127.0.0.1:3000';
 
@@ -114,6 +115,10 @@ async function main(): Promise<void> {
     browserMaxQueue: 10,
     browserRecyclePages: 200,
     browserRecycleMinutes: 30,
+    shotsDir: '/tmp/phase2-unused',
+    shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+    domainMinIntervalMs: 50,
+    robotsCacheTtlMs: 86_400_000,
   };
 
   const proxyBlocks: BlockedProxyEvent[] = [];
@@ -190,6 +195,6 @@ function autoRenderSummary(status: number, json: Record<string, unknown>): strin
 }
 
 main().catch((err) => {
-  console.error('Phase 2 demo failed:', err);
+  console.error('Phase 2 demo failed:', sanitizeErrorMessage(err));
   process.exit(1);
 });
