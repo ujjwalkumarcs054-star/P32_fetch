@@ -94,10 +94,12 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 - **Personal data stored & retention (`signals.funding_related_persons`):**
   - Public Form D filings include issuer executive officer, director, and promoter names, roles, and addresses. Per Section 0 rule 5 (minimisation), `parser.ts` and `signals.funding_related_persons` extract and store **only public filing `name` and `roles` (`text[]`)**, discarding all street/mailing/ZIP addresses and private contact details. Neither raw XML nor personal names are written to logs.
   - Retention: `funding_related_persons` rows are linked via `ON DELETE CASCADE` to `signals.funding_events` and are retained for the lifetime of the public SEC filing record in `signals.funding_events` (owner may set a fixed P32 archival TTL later in Section 8).
-- **UNVERIFIED SEC assumptions (synthetic fixtures used in Phase 5):**
-  - Phase 5 tests use **synthetic** offline fixtures only (`tests/fixtures/p32/`) and never call `sec.gov`.
-  - `primary_doc.xml` vs `-index.json` fallback filename consistency across historical SEC filings remains **UNVERIFIED** against live SEC filings (fallback is implemented and tested offline).
-  - Full live Form D XML tag variations (`revenueRange` vs `aggregateNetAssetValueRange`, `yearOfInc` element shape, multi-issuer edge cases) remain **UNVERIFIED** until Phase 6/live verification; `parser.ts` degrades gracefully on missing elements and records unknown element names.
+- **SEC assumptions (checked via approved 5-request live SEC check on `2026-12-01`, `scripts/live-sec-check.ts`):**
+  - `form.YYYYMMDD.idx` fixed-width format, header separator, `YYYYMMDD` dates, `D`/`D/A` extraction: **VERIFIED** (`4,784 / 4,784` rows parsed with `0` unparsed lines on `form.20261201.idx`; `D = 214`, `D/A = 77`).
+  - `primary_doc.xml` path consistency: **VERIFIED (3/3)** on the sampled `2 D` + `1 D/A` filings (all returned HTTP `200`; `0` `-index.json` fallbacks were needed, so live `-index.json` directory shape remains untested until a non-`primary_doc.xml` filing triggers it).
+  - Form D XML schema tags (`KNOWN_ROOT_KEYS` / `KNOWN_ISSUER_KEYS` / `KNOWN_OFFERING_KEYS`): **CHANGED** — in all 3 live filings (`0002165286-26-000001`, `0002165367-26-000001`, `0002091770-26-000002`), `<signatureBlock>` is nested inside **`<offeringData>`** (`offeringData.signatureBlock`), whereas our synthetic fixtures placed it at `<edgarSubmission>` root. All other parsed fields (`submissionType`, `primaryIssuer`, `yearOfInc.value`, `revenueRange`, `federalExemptionsExclusions.item`, `dateOfFirstSale`, `offeringSalesAmounts`, `investors`, `previousAccessionNumber`, `relatedPersonsList`) matched and populated cleanly. Multi-issuer and `aggregateNetAssetValueRange` shapes were not present in the 3 sampled filings.
+  - Vehicle tagging (`isFund` / `looksLikeInvestmentVehicle`): **CHANGED (observation)** — two sampled filings had `industryGroup = "REITS and Finance"`, `exemptions = ["06b", "3C.7", "3C"]`, and `Master REIT` in their company names, yet neither flagged `isFund` (`Pooled Investment Fund` only) nor `looksLikeVehicle` (missing `reit` / `master` keywords and `3C`/`3C.7` exemptions).
+  - See `Live SEC Format Verification (Phase 9 Pre-Phase-10 Check)` below for the required code changes (not yet applied).
 
 ---
 
@@ -141,9 +143,9 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 
 ## Phase 8 Implementation Notes, Domain Verification Rules & Patterns (P32)
 
-- **Scope & SEC live check status (`UNVERIFIED` until separate approval):**
-  - Phase 8 stays strictly **offline only** using synthetic fixtures and throwaway DBs (zero live `sec.gov` calls, zero real company website calls).
-  - Pre-approved **future** smallest live SEC check scope (`5–8 requests total`, NOT yet executed): 1 recent daily index (`form.YYYYMMDD.idx`), 2 `D` + 1 `D/A` `primary_doc.xml` fetches (plus up to 3 `-index.json` fallbacks), and 1 `https://data.sec.gov/submissions/CIK##########.json` lookup for one CIK from that index.
+- **Scope & SEC live check status (`VERIFIED` for daily index, `primary_doc.xml`, and submissions JSON shape; NO company website fetches executed):**
+  - Phase 8 domain verification and tests stayed strictly **offline only** using synthetic fixtures and throwaway DBs (zero real company website calls).
+  - The approved 5–8 request live SEC check executed on `phase-9` (`scripts/live-sec-check.ts`, `5` HTTP calls against `2026-12-01`); see section below.
 - **Tech industry-group scope (`src/p32/domain-verify.ts`):**
   - Targets `NOT is_fund`, `NOT orphan_amendment`, `NOT deleted_in_sec_index`, `COALESCE(domain_source, '') <> 'manual'`, where `industry_group` is one of: `Other Technology`, `Technology`, `Computers`, `Telecommunications`, `Semiconductors`, `Electronics`, `Biotechnology`.
 - **Fetch path, mode, token & caps:**
@@ -159,3 +161,20 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
   - **Marketplace/parking hosts (`PARKED_DOMAINS`, exact host or true subdomain `host === d || host.endsWith('.' + d)` ONLY — never substring match):** `sedoparking.com`, `sedo.com`, `bodis.com`, `hugedomains.com`, `dan.com`, `afternic.com`, `parkingcrew.net`, `above.com`, `domainmarket.com`, `buydomains.com`, `undeveloped.com`, `brandbucket.com`, `squadhelp.com`, `atom.com`, `godaddy.com`, `namecheap.com`, `dynadot.com`, `sav.com`, `domainagents.com`, `epik.com`, `porkbun.com`, `namesilo.com`, `efty.com`, `domainnamesales.com`, `uniregistry.com`.
   - **For-sale & parked text patterns (`FOR_SALE_PARKED_TEXT_PATTERNS`, always `none`):** `domain is for sale`, `this domain is for sale`, `domain name is for sale`, `may be for sale`, `buy this domain`, `buy now for`, `lease to own`, `inquire about this domain`, `make an offer on this domain`, `this domain has expired`, `this domain is parked`, `domain parked`, `parked by`, `parked free courtesy`, `courtesy of godaddy`, `sedo domain parking`, `related searches`, `get this domain`, `account suspended`, `welcome to nginx`, `apache2 ubuntu default page`, `apache2 debian default page`, `iis windows server`, `default web page`.
   - **Placeholder / coming-soon patterns (`PLACEHOLDER_TEXT_PATTERNS`, split from for-sale in Phase 9):** `website coming soon`, `site coming soon`, `coming soon`, `launching soon`, `page under construction`, `under construction`, `placeholder page`. Placeholder pages are **never `verified`** (even for `sec_submissions`); they yield **`guess`** (`sec_submissions_placeholder` / `name_candidate_placeholder`) if the page displays the company name, otherwise **`none`**.
+
+---
+
+## Live SEC Format Verification (Phase 9 Pre-Phase-10 Check)
+
+Executed **once** via `npx tsx --env-file=.env scripts/live-sec-check.ts` against `targetDay = 2026-12-01` (`5` requests of `8` hard max; throwaway DB `fetch_test_c8f0e190` created & dropped cleanly; zero raw responses written to disk; zero related-person names printed):
+
+- **Daily index (`form.20261201.idx`, 200 OK, `931,879` bytes): VERIFIED.** Fixed-width whitespace columns (`totalDataRows = 4784`, `unparsedLines = 0`, `113` distinct form tokens, `D = 214`, `D/A = 77`). Minor observation: multi-word SEC form names such as `SCHEDULE 13D` / `SCHEDULE 13G` split after the first whitespace token (`SCHEDULE`) in `formType`, with the suffix falling into `companyName`; does not affect `D` or `D/A` matching.
+- **Form `D` / `D/A` `primary_doc.xml` URL & core parser fields (3/3 200 OK): VERIFIED.** All 3 filings (`2 D`, `1 D/A`) loaded directly at `primary_doc.xml` with `0` fallbacks; `storeParsedFormD` stored `4` rows (`2 D`, `1 D/A`, `1` orphan root stub) in the throwaway DB. `-index.json` fallback and `aggregateNetAssetValueRange` / multi-issuer `issuerList` variations were not exercised by this 3-filing sample (keep `UNVERIFIED` note for those rare paths).
+- **Form D XML `<signatureBlock>` nesting: CHANGED.** Live filings place `<signatureBlock>` inside `<offeringData>` (`unknownElements: ["offeringData.signatureBlock"]` on all 3 filings), rather than top-level `<edgarSubmission>`.
+- **REIT / 3(c) fund & vehicle heuristics: CHANGED (observation).** Both sampled `D` filings (`11North AA Master REIT 3, LLC`, `11North Core Plus Master REIT, LLC`) had `industryGroup = "REITS and Finance"` and `exemptions = ["06b", "3C.7", "3C"]`, and evaluated to `isFund = false`, `looksLikeVehicle = false`.
+- **`data.sec.gov/submissions/CIK0002165286.json` (`200 OK`, `1,405` bytes): VERIFIED.** JSON contains string keys `website` (`""`) and `investorWebsite` (`""`), matching `domain-verify.ts` type expectations (`empty_string` when unset on private Form D filers).
+
+### Needed Code Changes Identified (Not Yet Applied)
+1. **`src/p32/parser.ts`:** Add `'signatureBlock'` to `KNOWN_OFFERING_KEYS` (while keeping `'signatureBlock'` in `KNOWN_ROOT_KEYS` for backward compatibility with synthetic fixtures) so standard Form D XML no longer flags `offeringData.signatureBlock` as an unknown element.
+2. **Optional / Owner Decision (`src/p32/parser.ts`):** Decide whether `looksLikeInvestmentVehicle` / fund classification should also flag `REIT` / `Master` keywords and/or Investment Company Act `3C` / `3C.1` / `3C.7` exemptions so `Master REIT` private funds are excluded consistently with `Pooled Investment Fund` vehicles.
+3. **Weekly rebuild index verification:** Quarterly master/company rebuild index (`master.YYYYMMDD.idx` / full-index) remains unexecuted against live SEC (stays for Phase 10 / post-approval operational check).
