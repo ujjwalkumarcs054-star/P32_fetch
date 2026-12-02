@@ -386,14 +386,15 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       expect(report.fetchCallsUsed).toBe(6);
       expect(report.skippedDueToFetchCap).toEqual(['0000100006-26-000001']);
 
-      // Verify exact DB state including NULL domain for 'none' and untouched 'manual' row
+      // Verify exact DB state including NULL domain for 'none', untouched 'manual' row, and corroborating signals
       const dbState = await db.signalsPool.query<{
         accession_no: string;
         domain: string | null;
         domain_confidence: string;
         domain_source: string | null;
+        domain_corroborating_signals: string[];
       }>(
-        `SELECT accession_no, domain, domain_confidence, domain_source
+        `SELECT accession_no, domain, domain_confidence, domain_source, domain_corroborating_signals
          FROM "signals".funding_events
          ORDER BY cik`,
       );
@@ -402,16 +403,19 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
         domain: 'sub-verified.example',
         domain_confidence: 'verified',
         domain_source: 'sec_submissions',
+        domain_corroborating_signals: ['sec_submissions'],
       });
       expect(byAcc.get('0000100002-26-000001')).toMatchObject({
         domain: 'acmerobotics.com',
         domain_confidence: 'verified',
         domain_source: 'name_candidate',
+        domain_corroborating_signals: ['hq_city', 'hq_state'],
       });
       expect(byAcc.get('0000100003-26-000001')).toMatchObject({
         domain: 'quietchip.ai',
         domain_confidence: 'guess',
         domain_source: 'name_candidate',
+        domain_corroborating_signals: [],
       });
       expect(byAcc.get('0000100004-26-000001')).toMatchObject({
         domain: null,
@@ -442,6 +446,136 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       await secMockAgent.close();
       await fetchMockAgent.close();
       await db.drop();
+    }
+  });
+
+  it('matches PARKED_DOMAINS strictly by exact host or subdomain (never substring) and covers new Phase 9 parked hosts/phrases', () => {
+    // Substring false-positive regression guards: dan.com / atom.com / sav.com substrings
+    for (const legitHost of ['https://jordan.com/', 'https://phantom.com/', 'https://nasav.com/']) {
+      const check = isParkedOrPlaceholderPage({
+        finalUrl: legitHost,
+        title: 'Legitimate Technology Company',
+        text: 'Enterprise software platform delivering observability and automated deployment pipelines.',
+      });
+      expect(check.parked).toBe(false);
+    }
+
+    // Exact or true subdomain matches -> for_sale_or_parked -> confidence none
+    const parkedHosts = [
+      'www.dan.com',
+      'sedo.com',
+      'sub.epik.com',
+      'porkbun.com',
+      'namesilo.com',
+      'efty.com',
+      'domainnamesales.com',
+      'uniregistry.com',
+    ];
+    for (const host of parkedHosts) {
+      const check = isParkedOrPlaceholderPage({
+        finalUrl: `https://${host}/landing`,
+        title: 'Domain Landing',
+        text: 'Welcome to this web property landing portal with several words.',
+      });
+      expect(check.parked).toBe(true);
+      expect(check.category).toBe('for_sale_or_parked');
+    }
+
+    // New Phase 9 for-sale phrases -> none even if company name appears on page
+    const forSalePhrases = [
+      'Related Searches: robotics software automation',
+      'This domain may be for sale to qualified buyers.',
+      'Lease to own this domain name starting today.',
+      'Buy now for $4,995 instant transfer.',
+      'Parked by registrar services free courtesy page.',
+    ];
+    for (const snippet of forSalePhrases) {
+      const evalRes = evaluatePageVerification({
+        issuer: {
+          company_name: 'Jordan Systems Inc.',
+          normalized_name: 'jordan systems',
+          hq_city: 'Austin',
+          hq_state_or_country: 'TX',
+        },
+        source: 'name_candidate',
+        page: {
+          ok: true,
+          httpStatus: 200,
+          upstreamStatus: 200,
+          finalUrl: 'https://jordan.com/',
+          title: 'Jordan Systems',
+          text: `Jordan Systems Austin TX ${snippet}`,
+        },
+      });
+      expect(evalRes.confidence).toBe('none');
+      expect(evalRes.corroboratingSignals).toEqual([]);
+    }
+  });
+
+  it('splits placeholder/coming-soon pages from for-sale: guess only when company name is shown, otherwise none, and never verified', () => {
+    const issuer = {
+      company_name: 'Phantom Optics Inc.',
+      normalized_name: 'phantom optics',
+      hq_city: 'Boston',
+      hq_state_or_country: 'MA',
+    };
+
+    const placeholderTexts = [
+      'Site Coming Soon',
+      'Website coming soon — stay tuned.',
+      'Launching soon in stealth mode.',
+      'Our new web experience is under construction.',
+      'This is a placeholder page while we build.',
+      'Coming soon.',
+    ];
+
+    for (const phrase of placeholderTexts) {
+      // Name present on placeholder page -> guess (even with HQ city/state or sec_submissions, NEVER verified)
+      const withNameCandidate = evaluatePageVerification({
+        issuer,
+        source: 'name_candidate',
+        page: {
+          ok: true,
+          httpStatus: 200,
+          upstreamStatus: 200,
+          finalUrl: 'https://phantom.com/',
+          title: 'Phantom Optics',
+          text: `${phrase} Phantom Optics Inc. Boston MA.`,
+        },
+      });
+      expect(withNameCandidate.confidence).toBe('guess');
+      expect(withNameCandidate.isPlaceholder).toBe(true);
+
+      const withSecSubmission = evaluatePageVerification({
+        issuer,
+        source: 'sec_submissions',
+        page: {
+          ok: true,
+          httpStatus: 200,
+          upstreamStatus: 200,
+          finalUrl: 'https://phantom.com/',
+          title: 'Phantom Optics',
+          text: `${phrase} Phantom Optics Boston MA.`,
+        },
+      });
+      expect(withSecSubmission.confidence).toBe('guess');
+      expect(withSecSubmission.isPlaceholder).toBe(true);
+
+      // Name absent on placeholder page -> none
+      const withoutName = evaluatePageVerification({
+        issuer,
+        source: 'name_candidate',
+        page: {
+          ok: true,
+          httpStatus: 200,
+          upstreamStatus: 200,
+          finalUrl: 'https://phantom.com/',
+          title: 'New Web Site',
+          text: `${phrase} Please check back later.`,
+        },
+      });
+      expect(withoutName.confidence).toBe('none');
+      expect(withoutName.isPlaceholder).toBe(true);
     }
   });
 });

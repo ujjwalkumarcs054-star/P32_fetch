@@ -19,6 +19,7 @@ export const DEFAULT_MAX_FETCH_CALLS_PER_RUN = 50;
 
 export const PARKED_DOMAINS = [
   'sedoparking.com',
+  'sedo.com',
   'bodis.com',
   'hugedomains.com',
   'dan.com',
@@ -36,35 +37,54 @@ export const PARKED_DOMAINS = [
   'dynadot.com',
   'sav.com',
   'domainagents.com',
+  'epik.com',
+  'porkbun.com',
+  'namesilo.com',
+  'efty.com',
+  'domainnamesales.com',
+  'uniregistry.com',
 ] as const;
 
-export const PARKED_TEXT_PATTERNS = [
+export const FOR_SALE_PARKED_TEXT_PATTERNS = [
   'domain is for sale',
   'this domain is for sale',
   'domain name is for sale',
+  'may be for sale',
   'buy this domain',
+  'buy now for',
+  'lease to own',
   'inquire about this domain',
   'make an offer on this domain',
   'this domain has expired',
   'this domain is parked',
   'domain parked',
+  'parked by',
   'parked free courtesy',
   'courtesy of godaddy',
   'sedo domain parking',
+  'related searches',
   'get this domain',
-  'website coming soon',
-  'site coming soon',
-  'coming soon',
-  'under construction',
-  'page under construction',
   'account suspended',
   'welcome to nginx',
   'apache2 ubuntu default page',
   'apache2 debian default page',
   'iis windows server',
   'default web page',
-  'placeholder page',
+] as const;
+
+export const PLACEHOLDER_TEXT_PATTERNS = [
+  'website coming soon',
+  'site coming soon',
+  'coming soon',
   'launching soon',
+  'page under construction',
+  'under construction',
+  'placeholder page',
+] as const;
+
+export const PARKED_TEXT_PATTERNS = [
+  ...FOR_SALE_PARKED_TEXT_PATTERNS,
+  ...PLACEHOLDER_TEXT_PATTERNS,
 ] as const;
 
 const US_STATE_NAMES: Record<string, string> = {
@@ -161,11 +181,17 @@ export interface VerifyDomainsOptions {
   testHooks?: DomainVerifyTestHooks;
 }
 
+export type DomainSource =
+  | 'sec_submissions'
+  | 'sec_submissions_placeholder'
+  | 'name_candidate'
+  | 'name_candidate_placeholder';
+
 export interface IssuerVerificationOutcome {
   accessionNo: string;
   domain: string | null;
   confidence: 'none' | 'guess' | 'verified';
-  source: 'sec_submissions' | 'name_candidate' | null;
+  source: DomainSource | null;
   corroboratingSignals: string[];
   reason: string;
 }
@@ -229,22 +255,33 @@ export function normalizeDomainFromWebsite(rawWebsite: string | null | undefined
   }
 }
 
+export function isParkedDomainHost(finalUrl?: string | null): string | null {
+  if (!finalUrl) return null;
+  try {
+    const host = new URL(finalUrl).hostname.toLowerCase().replace(/\.$/, '');
+    for (const parkedHost of PARKED_DOMAINS) {
+      if (host === parkedHost || host.endsWith(`.${parkedHost}`)) {
+        return host;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function isParkedOrPlaceholderPage(params: {
   finalUrl?: string | null;
   title?: string | null;
   text?: string | null;
-}): { parked: boolean; reason: string | null } {
-  if (params.finalUrl) {
-    try {
-      const host = new URL(params.finalUrl).hostname.toLowerCase();
-      for (const parkedHost of PARKED_DOMAINS) {
-        if (host === parkedHost || host.endsWith(`.${parkedHost}`)) {
-          return { parked: true, reason: `redirected to parked/marketplace host ${host}` };
-        }
-      }
-    } catch {
-      // Ignore malformed finalUrl here; checked below via content
-    }
+}): { parked: boolean; category: 'for_sale_or_parked' | 'placeholder' | null; reason: string | null } {
+  const matchedParkedHost = isParkedDomainHost(params.finalUrl);
+  if (matchedParkedHost) {
+    return {
+      parked: true,
+      category: 'for_sale_or_parked',
+      reason: `redirected to parked/marketplace host ${matchedParkedHost}`,
+    };
   }
 
   const combinedLower = `${params.title ?? ''} ${params.text ?? ''}`
@@ -253,21 +290,39 @@ export function isParkedOrPlaceholderPage(params: {
     .trim();
 
   if (!combinedLower) {
-    return { parked: true, reason: 'empty title and text' };
+    return { parked: true, category: 'for_sale_or_parked', reason: 'empty title and text' };
   }
 
-  for (const pattern of PARKED_TEXT_PATTERNS) {
+  for (const pattern of FOR_SALE_PARKED_TEXT_PATTERNS) {
     if (combinedLower.includes(pattern)) {
-      return { parked: true, reason: `matched parked/placeholder pattern "${pattern}"` };
+      return {
+        parked: true,
+        category: 'for_sale_or_parked',
+        reason: `matched parked/for-sale pattern "${pattern}"`,
+      };
+    }
+  }
+
+  for (const pattern of PLACEHOLDER_TEXT_PATTERNS) {
+    if (combinedLower.includes(pattern)) {
+      return {
+        parked: true,
+        category: 'placeholder',
+        reason: `matched placeholder pattern "${pattern}"`,
+      };
     }
   }
 
   const words = combinedLower.split(' ').filter(Boolean);
   if (words.length < 3) {
-    return { parked: true, reason: 'trivial placeholder content (< 3 words)' };
+    return {
+      parked: true,
+      category: 'for_sale_or_parked',
+      reason: 'trivial placeholder content (< 3 words)',
+    };
   }
 
-  return { parked: false, reason: null };
+  return { parked: false, category: null, reason: null };
 }
 
 export function evaluatePageVerification(params: {
@@ -279,14 +334,18 @@ export function evaluatePageVerification(params: {
   source: 'sec_submissions' | 'name_candidate';
 }): {
   confidence: 'none' | 'guess' | 'verified';
+  isPlaceholder: boolean;
   corroboratingSignals: string[];
   reason: string;
 } {
   if (!params.page.ok || params.page.httpStatus !== 200 || (params.page.upstreamStatus ?? 200) !== 200) {
     return {
       confidence: 'none',
+      isPlaceholder: false,
       corroboratingSignals: [],
-      reason: params.page.error ?? `unreachable or non-200 HTTP (${params.page.upstreamStatus ?? params.page.httpStatus})`,
+      reason:
+        params.page.error ??
+        `unreachable or non-200 HTTP (${params.page.upstreamStatus ?? params.page.httpStatus})`,
     };
   }
 
@@ -295,29 +354,53 @@ export function evaluatePageVerification(params: {
     title: params.page.title,
     text: params.page.text,
   });
-  if (parkedCheck.parked) {
+
+  if (parkedCheck.category === 'for_sale_or_parked') {
     return {
       confidence: 'none',
+      isPlaceholder: false,
       corroboratingSignals: [],
-      reason: parkedCheck.reason ?? 'parked/placeholder page',
-    };
-  }
-
-  if (params.source === 'sec_submissions') {
-    return {
-      confidence: 'verified',
-      corroboratingSignals: ['sec_submissions'],
-      reason: 'reachable non-parked SEC submissions website',
+      reason: parkedCheck.reason ?? 'parked/for-sale page',
     };
   }
 
   const rawCombined = `${params.page.title ?? ''}\n${params.page.text ?? ''}`;
   const normCombined = normalizePhrase(rawCombined);
   const normCompany = normalizePhrase(params.issuer.normalized_name || params.issuer.company_name);
+  const companyNameMatched = normCompany.length >= 2 && containsWholePhrase(normCombined, normCompany);
 
-  if (normCompany.length < 2 || !containsWholePhrase(normCombined, normCompany)) {
+  // Placeholder / coming-soon pages may NEVER be marked 'verified' (even for sec_submissions).
+  // They yield 'guess' when the company name appears on the page, otherwise 'none'.
+  if (parkedCheck.category === 'placeholder') {
+    if (companyNameMatched) {
+      return {
+        confidence: 'guess',
+        isPlaceholder: true,
+        corroboratingSignals: [],
+        reason: `${parkedCheck.reason}; company name matched on placeholder page`,
+      };
+    }
     return {
       confidence: 'none',
+      isPlaceholder: true,
+      corroboratingSignals: [],
+      reason: `${parkedCheck.reason}; page did not match company name`,
+    };
+  }
+
+  if (params.source === 'sec_submissions') {
+    return {
+      confidence: 'verified',
+      isPlaceholder: false,
+      corroboratingSignals: ['sec_submissions'],
+      reason: 'reachable non-parked SEC submissions website',
+    };
+  }
+
+  if (!companyNameMatched) {
+    return {
+      confidence: 'none',
+      isPlaceholder: false,
       corroboratingSignals: [],
       reason: 'page did not match company name',
     };
@@ -358,6 +441,7 @@ export function evaluatePageVerification(params: {
   if (signals.length > 0) {
     return {
       confidence: 'verified',
+      isPlaceholder: false,
       corroboratingSignals: signals,
       reason: `company name matched with corroborating signal(s): ${signals.join(', ')}`,
     };
@@ -365,6 +449,7 @@ export function evaluatePageVerification(params: {
 
   return {
     confidence: 'guess',
+    isPlaceholder: false,
     corroboratingSignals: [],
     reason: 'company name matched without corroborating signal',
   };
@@ -467,22 +552,29 @@ async function fetchSecSubmissionWebsite(
 async function persistDomainResult(
   pool: Pool,
   accessionNo: string,
-  result: { domain: string | null; confidence: 'none' | 'guess' | 'verified'; source: string | null },
+  result: {
+    domain: string | null;
+    confidence: 'none' | 'guess' | 'verified';
+    source: string | null;
+    corroboratingSignals: string[];
+  },
 ): Promise<boolean> {
   // Safety rules:
   // 1. Never store a domain when confidence is 'none'.
   // 2. Never overwrite a row with domain_source = 'manual'.
   const persistedDomain = result.confidence === 'none' ? null : result.domain;
   const persistedSource = result.confidence === 'none' ? null : result.source;
+  const persistedSignals = result.confidence === 'verified' ? result.corroboratingSignals : [];
 
   const res = await pool.query(
     `UPDATE "signals".funding_events
      SET domain = $2,
          domain_confidence = $3,
-         domain_source = $4
+         domain_source = $4,
+         domain_corroborating_signals = $5
      WHERE accession_no = $1
        AND COALESCE(domain_source, '') <> 'manual'`,
-    [accessionNo, persistedDomain, result.confidence, persistedSource],
+    [accessionNo, persistedDomain, result.confidence, persistedSource, persistedSignals],
   );
   return (res.rowCount ?? 0) > 0;
 }
@@ -535,6 +627,7 @@ export async function verifyCompanyDomains(
     }
 
     let decided: IssuerVerificationOutcome | null = null;
+    let bestGuess: IssuerVerificationOutcome | null = null;
 
     // 1. Check SEC submissions.json website/investorWebsite
     const secWebsiteDomain = await fetchSecSubmissionWebsite(opts.edgarClient, issuer.cik);
@@ -560,13 +653,21 @@ export async function verifyCompanyDomains(
           corroboratingSignals: evalRes.corroboratingSignals,
           reason: evalRes.reason,
         };
+      } else if (evalRes.confidence === 'guess') {
+        bestGuess = {
+          accessionNo: issuer.accession_no,
+          domain: secWebsiteDomain,
+          confidence: 'guess',
+          source: evalRes.isPlaceholder ? 'sec_submissions_placeholder' : 'sec_submissions',
+          corroboratingSignals: [],
+          reason: evalRes.reason,
+        };
       }
     }
 
     // 2. Fallback: up to 4 candidates derived strictly from company normalized_name
     if (!decided) {
       const candidates = generateCompanyDomainCandidates(issuer.normalized_name);
-      let bestGuess: IssuerVerificationOutcome | null = null;
       let hitCapDuringCandidates = false;
 
       for (const candidateDomain of candidates) {
@@ -604,7 +705,7 @@ export async function verifyCompanyDomains(
             accessionNo: issuer.accession_no,
             domain: candidateDomain,
             confidence: 'guess',
-            source: 'name_candidate',
+            source: evalRes.isPlaceholder ? 'name_candidate_placeholder' : 'name_candidate',
             corroboratingSignals: [],
             reason: evalRes.reason,
           };
@@ -636,6 +737,7 @@ export async function verifyCompanyDomains(
       domain: decided.domain,
       confidence: decided.confidence,
       source: decided.source,
+      corroboratingSignals: decided.corroboratingSignals,
     });
 
     if (decided.confidence === 'verified') verifiedCount += 1;
