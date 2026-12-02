@@ -1,0 +1,658 @@
+import dns from 'node:dns/promises';
+import type { Pool } from 'pg';
+import { fetch as undiciFetch, type Dispatcher } from 'undici';
+import { sanitizeErrorMessage } from '../shared/sanitize.js';
+import type { EdgarClient } from './edgar-client.js';
+
+export const TECH_INDUSTRY_GROUPS = [
+  'Other Technology',
+  'Technology',
+  'Computers',
+  'Telecommunications',
+  'Semiconductors',
+  'Electronics',
+  'Biotechnology',
+] as const;
+
+export const CANDIDATE_TLDS = ['.com', '.ai', '.io', '.co'] as const;
+export const DEFAULT_MAX_FETCH_CALLS_PER_RUN = 50;
+
+export const PARKED_DOMAINS = [
+  'sedoparking.com',
+  'bodis.com',
+  'hugedomains.com',
+  'dan.com',
+  'afternic.com',
+  'parkingcrew.net',
+  'above.com',
+  'domainmarket.com',
+  'buydomains.com',
+  'undeveloped.com',
+  'brandbucket.com',
+  'squadhelp.com',
+  'atom.com',
+  'godaddy.com',
+  'namecheap.com',
+  'dynadot.com',
+  'sav.com',
+  'domainagents.com',
+] as const;
+
+export const PARKED_TEXT_PATTERNS = [
+  'domain is for sale',
+  'this domain is for sale',
+  'domain name is for sale',
+  'buy this domain',
+  'inquire about this domain',
+  'make an offer on this domain',
+  'this domain has expired',
+  'this domain is parked',
+  'domain parked',
+  'parked free courtesy',
+  'courtesy of godaddy',
+  'sedo domain parking',
+  'get this domain',
+  'website coming soon',
+  'site coming soon',
+  'coming soon',
+  'under construction',
+  'page under construction',
+  'account suspended',
+  'welcome to nginx',
+  'apache2 ubuntu default page',
+  'apache2 debian default page',
+  'iis windows server',
+  'default web page',
+  'placeholder page',
+  'launching soon',
+] as const;
+
+const US_STATE_NAMES: Record<string, string> = {
+  AL: 'alabama',
+  AK: 'alaska',
+  AZ: 'arizona',
+  AR: 'arkansas',
+  CA: 'california',
+  CO: 'colorado',
+  CT: 'connecticut',
+  DE: 'delaware',
+  FL: 'florida',
+  GA: 'georgia',
+  HI: 'hawaii',
+  ID: 'idaho',
+  IL: 'illinois',
+  IN: 'indiana',
+  IA: 'iowa',
+  KS: 'kansas',
+  KY: 'kentucky',
+  LA: 'louisiana',
+  ME: 'maine',
+  MD: 'maryland',
+  MA: 'massachusetts',
+  MI: 'michigan',
+  MN: 'minnesota',
+  MS: 'mississippi',
+  MO: 'missouri',
+  MT: 'montana',
+  NE: 'nebraska',
+  NV: 'nevada',
+  NH: 'new hampshire',
+  NJ: 'new jersey',
+  NM: 'new mexico',
+  NY: 'new york',
+  NC: 'north carolina',
+  ND: 'north dakota',
+  OH: 'ohio',
+  OK: 'oklahoma',
+  OR: 'oregon',
+  PA: 'pennsylvania',
+  RI: 'rhode island',
+  SC: 'south carolina',
+  SD: 'south dakota',
+  TN: 'tennessee',
+  TX: 'texas',
+  UT: 'utah',
+  VT: 'vermont',
+  VA: 'virginia',
+  WA: 'washington',
+  WV: 'west virginia',
+  WI: 'wisconsin',
+  WY: 'wyoming',
+  DC: 'district of columbia',
+};
+
+export interface DomainVerifyIssuer {
+  accession_no: string;
+  cik: string;
+  company_name: string;
+  normalized_name: string;
+  hq_city: string | null;
+  hq_state_or_country: string | null;
+  industry_group: string | null;
+  domain: string | null;
+  domain_confidence: 'none' | 'guess' | 'verified';
+  domain_source: string | null;
+}
+
+export interface FetchServicePageResult {
+  ok: boolean;
+  httpStatus: number;
+  upstreamStatus?: number;
+  finalUrl: string | null;
+  title: string | null;
+  text: string | null;
+  error?: string;
+}
+
+export interface DomainVerifyTestHooks {
+  /** Code-injected DNS lookup (never read from env or config). */
+  dnsLookup?: (hostname: string) => Promise<boolean>;
+  /** Optional custom dispatcher for calling local HTTP FETCH server in tests/demos. */
+  fetchDispatcher?: Dispatcher;
+}
+
+export interface VerifyDomainsOptions {
+  pool: Pool;
+  fetchBaseUrl: string;
+  fetchToken: string;
+  edgarClient?: EdgarClient;
+  maxFetchCallsPerRun?: number;
+  limitIssuers?: number;
+  testHooks?: DomainVerifyTestHooks;
+}
+
+export interface IssuerVerificationOutcome {
+  accessionNo: string;
+  domain: string | null;
+  confidence: 'none' | 'guess' | 'verified';
+  source: 'sec_submissions' | 'name_candidate' | null;
+  corroboratingSignals: string[];
+  reason: string;
+}
+
+export interface VerifyDomainsReport {
+  checkedIssuers: number;
+  verifiedCount: number;
+  guessCount: number;
+  noneCount: number;
+  fetchCallsUsed: number;
+  maxFetchCallsPerRun: number;
+  skippedDueToFetchCap: string[];
+  outcomes: IssuerVerificationOutcome[];
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizePhrase(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function containsWholePhrase(haystackNormalized: string, needleNormalized: string): boolean {
+  if (!haystackNormalized || !needleNormalized) return false;
+  const re = new RegExp(`(?:^|\\s)${escapeRegExp(needleNormalized)}(?:$|\\s)`);
+  return re.test(haystackNormalized);
+}
+
+/**
+ * Generates up to 4 candidate domains strictly from the company's normalized name.
+ * Never derives domains from any related person's name.
+ */
+export function generateCompanyDomainCandidates(normalizedName: string): string[] {
+  const slug = normalizedName.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (slug.length < 2) {
+    return [];
+  }
+  return CANDIDATE_TLDS.map((tld) => `${slug}${tld}`);
+}
+
+export function normalizeDomainFromWebsite(rawWebsite: string | null | undefined): string | null {
+  const raw = rawWebsite?.trim();
+  if (!raw) return null;
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host || !host.includes('.') || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host === 'localhost') {
+      return null;
+    }
+    return host;
+  } catch {
+    return null;
+  }
+}
+
+export function isParkedOrPlaceholderPage(params: {
+  finalUrl?: string | null;
+  title?: string | null;
+  text?: string | null;
+}): { parked: boolean; reason: string | null } {
+  if (params.finalUrl) {
+    try {
+      const host = new URL(params.finalUrl).hostname.toLowerCase();
+      for (const parkedHost of PARKED_DOMAINS) {
+        if (host === parkedHost || host.endsWith(`.${parkedHost}`)) {
+          return { parked: true, reason: `redirected to parked/marketplace host ${host}` };
+        }
+      }
+    } catch {
+      // Ignore malformed finalUrl here; checked below via content
+    }
+  }
+
+  const combinedLower = `${params.title ?? ''} ${params.text ?? ''}`
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!combinedLower) {
+    return { parked: true, reason: 'empty title and text' };
+  }
+
+  for (const pattern of PARKED_TEXT_PATTERNS) {
+    if (combinedLower.includes(pattern)) {
+      return { parked: true, reason: `matched parked/placeholder pattern "${pattern}"` };
+    }
+  }
+
+  const words = combinedLower.split(' ').filter(Boolean);
+  if (words.length < 3) {
+    return { parked: true, reason: 'trivial placeholder content (< 3 words)' };
+  }
+
+  return { parked: false, reason: null };
+}
+
+export function evaluatePageVerification(params: {
+  issuer: Pick<
+    DomainVerifyIssuer,
+    'company_name' | 'normalized_name' | 'hq_city' | 'hq_state_or_country'
+  >;
+  page: FetchServicePageResult;
+  source: 'sec_submissions' | 'name_candidate';
+}): {
+  confidence: 'none' | 'guess' | 'verified';
+  corroboratingSignals: string[];
+  reason: string;
+} {
+  if (!params.page.ok || params.page.httpStatus !== 200 || (params.page.upstreamStatus ?? 200) !== 200) {
+    return {
+      confidence: 'none',
+      corroboratingSignals: [],
+      reason: params.page.error ?? `unreachable or non-200 HTTP (${params.page.upstreamStatus ?? params.page.httpStatus})`,
+    };
+  }
+
+  const parkedCheck = isParkedOrPlaceholderPage({
+    finalUrl: params.page.finalUrl,
+    title: params.page.title,
+    text: params.page.text,
+  });
+  if (parkedCheck.parked) {
+    return {
+      confidence: 'none',
+      corroboratingSignals: [],
+      reason: parkedCheck.reason ?? 'parked/placeholder page',
+    };
+  }
+
+  if (params.source === 'sec_submissions') {
+    return {
+      confidence: 'verified',
+      corroboratingSignals: ['sec_submissions'],
+      reason: 'reachable non-parked SEC submissions website',
+    };
+  }
+
+  const rawCombined = `${params.page.title ?? ''}\n${params.page.text ?? ''}`;
+  const normCombined = normalizePhrase(rawCombined);
+  const normCompany = normalizePhrase(params.issuer.normalized_name || params.issuer.company_name);
+
+  if (normCompany.length < 2 || !containsWholePhrase(normCombined, normCompany)) {
+    return {
+      confidence: 'none',
+      corroboratingSignals: [],
+      reason: 'page did not match company name',
+    };
+  }
+
+  const signals: string[] = [];
+
+  // Corroborating signal 1: HQ city on page
+  const hqCityNorm = params.issuer.hq_city ? normalizePhrase(params.issuer.hq_city) : '';
+  if (hqCityNorm.length >= 3 && containsWholePhrase(normCombined, hqCityNorm)) {
+    signals.push('hq_city');
+  }
+
+  // Corroborating signal 2: HQ state code (case-sensitive 2-letter US abbr) or full state/region name
+  const stateRaw = params.issuer.hq_state_or_country?.trim() ?? '';
+  if (stateRaw.length === 2 && US_STATE_NAMES[stateRaw.toUpperCase()]) {
+    const abbr = stateRaw.toUpperCase();
+    const fullName = US_STATE_NAMES[abbr]!;
+    const abbrRe = new RegExp(`(?:^|[^A-Za-z])${escapeRegExp(abbr)}(?:$|[^A-Za-z])`);
+    if (abbrRe.test(rawCombined) || containsWholePhrase(normCombined, fullName)) {
+      signals.push('hq_state');
+    }
+  } else if (stateRaw.length >= 3) {
+    if (containsWholePhrase(normCombined, normalizePhrase(stateRaw))) {
+      signals.push('hq_state');
+    }
+  }
+
+  // Corroborating signal 3: exact legal company_name (requires distinct legal name form beyond bare stem)
+  const legalNorm = normalizePhrase(params.issuer.company_name);
+  if (
+    legalNorm.length > normCompany.length &&
+    containsWholePhrase(normCombined, legalNorm)
+  ) {
+    signals.push('legal_name');
+  }
+
+  if (signals.length > 0) {
+    return {
+      confidence: 'verified',
+      corroboratingSignals: signals,
+      reason: `company name matched with corroborating signal(s): ${signals.join(', ')}`,
+    };
+  }
+
+  return {
+    confidence: 'guess',
+    corroboratingSignals: [],
+    reason: 'company name matched without corroborating signal',
+  };
+}
+
+async function fetchViaFetchService(params: {
+  fetchBaseUrl: string;
+  fetchToken: string;
+  targetUrl: string;
+  dispatcher?: Dispatcher;
+}): Promise<FetchServicePageResult> {
+  try {
+    const endpoint = `${params.fetchBaseUrl.replace(/\/+$/, '')}/v1/fetch`;
+    const res = await undiciFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${params.fetchToken}`,
+      },
+      // Phase 8 strictly uses mode: "static" (no render fallback).
+      body: JSON.stringify({ url: params.targetUrl, mode: 'static' }),
+      ...(params.dispatcher ? { dispatcher: params.dispatcher } : {}),
+    });
+
+    const data = (await res.json()) as {
+      status?: number;
+      final_url?: string | null;
+      title?: string | null;
+      text?: string | null;
+      error?: string;
+      message?: string;
+    };
+
+    if (res.status !== 200) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        finalUrl: null,
+        title: null,
+        text: null,
+        error: data.error ?? `fetch service HTTP ${res.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      upstreamStatus: data.status ?? 200,
+      finalUrl: data.final_url ?? params.targetUrl,
+      title: data.title ?? null,
+      text: data.text ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      httpStatus: 500,
+      finalUrl: null,
+      title: null,
+      text: null,
+      error: sanitizeErrorMessage(err),
+    };
+  }
+}
+
+async function defaultDnsResolves(hostname: string): Promise<boolean> {
+  try {
+    const records = await dns.lookup(hostname, { all: true });
+    return records.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchSecSubmissionWebsite(
+  edgarClient: EdgarClient | undefined,
+  cik: string,
+): Promise<string | null> {
+  if (!edgarClient) return null;
+  const cikPadded = cik.replace(/\D/g, '').padStart(10, '0');
+  const url = `https://data.sec.gov/submissions/CIK${cikPadded}.json`;
+  try {
+    const res = await edgarClient.getText(url, { allowNotFound: true });
+    if (res.status !== 200 || !res.body) return null;
+    const json = JSON.parse(res.body) as {
+      website?: unknown;
+      investorWebsite?: unknown;
+    };
+    const website = typeof json.website === 'string' ? normalizeDomainFromWebsite(json.website) : null;
+    if (website) return website;
+    const inv =
+      typeof json.investorWebsite === 'string'
+        ? normalizeDomainFromWebsite(json.investorWebsite)
+        : null;
+    return inv;
+  } catch {
+    return null;
+  }
+}
+
+async function persistDomainResult(
+  pool: Pool,
+  accessionNo: string,
+  result: { domain: string | null; confidence: 'none' | 'guess' | 'verified'; source: string | null },
+): Promise<boolean> {
+  // Safety rules:
+  // 1. Never store a domain when confidence is 'none'.
+  // 2. Never overwrite a row with domain_source = 'manual'.
+  const persistedDomain = result.confidence === 'none' ? null : result.domain;
+  const persistedSource = result.confidence === 'none' ? null : result.source;
+
+  const res = await pool.query(
+    `UPDATE "signals".funding_events
+     SET domain = $2,
+         domain_confidence = $3,
+         domain_source = $4
+     WHERE accession_no = $1
+       AND COALESCE(domain_source, '') <> 'manual'`,
+    [accessionNo, persistedDomain, result.confidence, persistedSource],
+  );
+  return (res.rowCount ?? 0) > 0;
+}
+
+/**
+ * Derives and verifies company domains for in-scope non-fund technology-group Form D issuers:
+ * 1. Tries SEC submissions.json website/investorWebsite via EdgarClient.
+ * 2. Generates <= 4 domain candidates from normalized company name ONLY (never related persons).
+ * 3. Fetches candidate homepages strictly through POST /v1/fetch (mode: "static").
+ */
+export async function verifyCompanyDomains(
+  opts: VerifyDomainsOptions,
+): Promise<VerifyDomainsReport> {
+  const maxFetchCallsPerRun = opts.maxFetchCallsPerRun ?? DEFAULT_MAX_FETCH_CALLS_PER_RUN;
+  const limitIssuers = opts.limitIssuers ?? 100;
+  const dnsLookup = opts.testHooks?.dnsLookup ?? defaultDnsResolves;
+
+  const issuersRes = await opts.pool.query<DomainVerifyIssuer>(
+    `SELECT accession_no, cik, company_name, normalized_name,
+            hq_city, hq_state_or_country, industry_group,
+            domain, domain_confidence, domain_source
+     FROM "signals".funding_events
+     WHERE form_type = 'D'
+       AND NOT is_fund
+       AND NOT orphan_amendment
+       AND NOT deleted_in_sec_index
+       AND COALESCE(domain_source, '') <> 'manual'
+       AND domain_confidence = 'none'
+       AND industry_group = ANY($1::text[])
+     ORDER BY filed_date DESC, id DESC
+     LIMIT $2`,
+    [[...TECH_INDUSTRY_GROUPS], limitIssuers],
+  );
+
+  let fetchCallsUsed = 0;
+  let verifiedCount = 0;
+  let guessCount = 0;
+  let noneCount = 0;
+  const skippedDueToFetchCap: string[] = [];
+  const outcomes: IssuerVerificationOutcome[] = [];
+
+  for (const issuer of issuersRes.rows) {
+    if (issuer.domain_source === 'manual') {
+      continue;
+    }
+
+    if (fetchCallsUsed >= maxFetchCallsPerRun) {
+      skippedDueToFetchCap.push(issuer.accession_no);
+      continue;
+    }
+
+    let decided: IssuerVerificationOutcome | null = null;
+
+    // 1. Check SEC submissions.json website/investorWebsite
+    const secWebsiteDomain = await fetchSecSubmissionWebsite(opts.edgarClient, issuer.cik);
+    if (secWebsiteDomain) {
+      if (fetchCallsUsed >= maxFetchCallsPerRun) {
+        skippedDueToFetchCap.push(issuer.accession_no);
+        continue;
+      }
+      fetchCallsUsed += 1;
+      const page = await fetchViaFetchService({
+        fetchBaseUrl: opts.fetchBaseUrl,
+        fetchToken: opts.fetchToken,
+        targetUrl: `https://${secWebsiteDomain}/`,
+        ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
+      });
+      const evalRes = evaluatePageVerification({ issuer, page, source: 'sec_submissions' });
+      if (evalRes.confidence === 'verified') {
+        decided = {
+          accessionNo: issuer.accession_no,
+          domain: secWebsiteDomain,
+          confidence: 'verified',
+          source: 'sec_submissions',
+          corroboratingSignals: evalRes.corroboratingSignals,
+          reason: evalRes.reason,
+        };
+      }
+    }
+
+    // 2. Fallback: up to 4 candidates derived strictly from company normalized_name
+    if (!decided) {
+      const candidates = generateCompanyDomainCandidates(issuer.normalized_name);
+      let bestGuess: IssuerVerificationOutcome | null = null;
+      let hitCapDuringCandidates = false;
+
+      for (const candidateDomain of candidates) {
+        const resolves = await dnsLookup(candidateDomain);
+        if (!resolves) {
+          continue;
+        }
+        if (fetchCallsUsed >= maxFetchCallsPerRun) {
+          hitCapDuringCandidates = true;
+          break;
+        }
+
+        fetchCallsUsed += 1;
+        const page = await fetchViaFetchService({
+          fetchBaseUrl: opts.fetchBaseUrl,
+          fetchToken: opts.fetchToken,
+          targetUrl: `https://${candidateDomain}/`,
+          ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
+        });
+        const evalRes = evaluatePageVerification({ issuer, page, source: 'name_candidate' });
+
+        if (evalRes.confidence === 'verified') {
+          decided = {
+            accessionNo: issuer.accession_no,
+            domain: candidateDomain,
+            confidence: 'verified',
+            source: 'name_candidate',
+            corroboratingSignals: evalRes.corroboratingSignals,
+            reason: evalRes.reason,
+          };
+          break;
+        }
+        if (evalRes.confidence === 'guess' && !bestGuess) {
+          bestGuess = {
+            accessionNo: issuer.accession_no,
+            domain: candidateDomain,
+            confidence: 'guess',
+            source: 'name_candidate',
+            corroboratingSignals: [],
+            reason: evalRes.reason,
+          };
+        }
+      }
+
+      if (!decided) {
+        if (bestGuess) {
+          decided = bestGuess;
+        } else if (hitCapDuringCandidates) {
+          skippedDueToFetchCap.push(issuer.accession_no);
+          continue;
+        }
+      }
+    }
+
+    if (!decided) {
+      decided = {
+        accessionNo: issuer.accession_no,
+        domain: null,
+        confidence: 'none',
+        source: null,
+        corroboratingSignals: [],
+        reason: 'no verified or guess domain matched',
+      };
+    }
+
+    await persistDomainResult(opts.pool, issuer.accession_no, {
+      domain: decided.domain,
+      confidence: decided.confidence,
+      source: decided.source,
+    });
+
+    if (decided.confidence === 'verified') verifiedCount += 1;
+    else if (decided.confidence === 'guess') guessCount += 1;
+    else noneCount += 1;
+
+    outcomes.push(decided);
+  }
+
+  return {
+    checkedIssuers: issuersRes.rows.length,
+    verifiedCount,
+    guessCount,
+    noneCount,
+    fetchCallsUsed,
+    maxFetchCallsPerRun,
+    skippedDueToFetchCap,
+    outcomes,
+  };
+}

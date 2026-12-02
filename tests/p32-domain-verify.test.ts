@@ -1,0 +1,447 @@
+import type { AddressInfo } from 'node:net';
+import { MockAgent } from 'undici';
+import { describe, expect, it } from 'vitest';
+import type { AppConfig } from '../src/config.js';
+import {
+  DEFAULT_MAX_FETCH_CALLS_PER_RUN,
+  evaluatePageVerification,
+  generateCompanyDomainCandidates,
+  isParkedOrPlaceholderPage,
+  normalizeDomainFromWebsite,
+  verifyCompanyDomains,
+} from '../src/p32/domain-verify.js';
+import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
+import { buildServer } from '../src/server.js';
+import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
+import { createThrowawayTestDb } from './helpers/throwaway-db.js';
+
+describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked Guards)', { timeout: 90_000 }, () => {
+  it('generates at most 4 candidates strictly from normalized company names (never related-person names)', () => {
+    expect(generateCompanyDomainCandidates('acme robotics')).toEqual([
+      'acmerobotics.com',
+      'acmerobotics.ai',
+      'acmerobotics.io',
+      'acmerobotics.co',
+    ]);
+    expect(generateCompanyDomainCandidates('acme robotics')).toHaveLength(4);
+    expect(generateCompanyDomainCandidates('')).toEqual([]);
+
+    expect(normalizeDomainFromWebsite('https://www.acme.io/about')).toBe('www.acme.io');
+    expect(normalizeDomainFromWebsite('http://127.0.0.1/admin')).toBeNull();
+    expect(normalizeDomainFromWebsite('https://user:pass@example.com')).toBeNull();
+  });
+
+  it('detects parked domains, for-sale text, placeholders, and non-matching non-parked pages', () => {
+    expect(
+      isParkedOrPlaceholderPage({
+        finalUrl: 'https://www.sedoparking.com/parked',
+        title: 'Parked Page',
+        text: 'This domain may be for sale',
+      }).parked,
+    ).toBe(true);
+
+    expect(
+      isParkedOrPlaceholderPage({
+        finalUrl: 'https://acme.ai/',
+        title: 'acme.ai - Buy this domain today',
+        text: 'Inquire about this domain now on our marketplace.',
+      }).parked,
+    ).toBe(true);
+
+    expect(
+      isParkedOrPlaceholderPage({
+        finalUrl: 'https://acme.ai/',
+        title: 'Coming Soon',
+        text: 'Website coming soon.',
+      }).parked,
+    ).toBe(true);
+
+    expect(
+      isParkedOrPlaceholderPage({
+        finalUrl: 'https://acme.ai/',
+        title: 'Ok',
+        text: 'Hello',
+      }).parked,
+    ).toBe(true);
+
+    const issuer = {
+      company_name: 'Acme Robotics Inc.',
+      normalized_name: 'acme robotics',
+      hq_city: 'Austin',
+      hq_state_or_country: 'TX',
+    };
+
+    // Case 1: Non-parked reachable 200 page with NO company name match -> confidence 'none'
+    const noMatch = evaluatePageVerification({
+      issuer,
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.com/',
+        title: 'Completely Unrelated Gardening Supply',
+        text: 'Buy seeds, shovels, and compost bins online with fast shipping nationwide.',
+      },
+    });
+    expect(noMatch.confidence).toBe('none');
+
+    // Case 2: Name match WITHOUT corroborating signal -> confidence 'guess'
+    const guessMatch = evaluatePageVerification({
+      issuer,
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.com/',
+        title: 'Acme Robotics — Autonomous Systems',
+        text: 'We build modular actuators and factory automation controllers.',
+      },
+    });
+    expect(guessMatch.confidence).toBe('guess');
+    expect(guessMatch.corroboratingSignals).toEqual([]);
+
+    // Case 3a: Name match WITH HQ city corroboration -> confidence 'verified'
+    const verifiedCity = evaluatePageVerification({
+      issuer,
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.com/',
+        title: 'Acme Robotics',
+        text: 'Acme Robotics manufactures warehouse robots in Austin for logistics teams.',
+      },
+    });
+    expect(verifiedCity.confidence).toBe('verified');
+    expect(verifiedCity.corroboratingSignals).toContain('hq_city');
+
+    // Case 3b: Name match WITH HQ state (case-sensitive 2-letter or full state name) -> 'verified'
+    const verifiedState = evaluatePageVerification({
+      issuer: { ...issuer, hq_city: null, hq_state_or_country: 'IN' },
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.ai/',
+        title: 'Acme Robotics',
+        text: 'Acme Robotics operates in engineering facilities across IN.',
+      },
+    });
+    expect(verifiedState.confidence).toBe('verified');
+    expect(verifiedState.corroboratingSignals).toContain('hq_state');
+
+    // Lowercase "in" alone must NOT count as state IN corroboration!
+    const lowercaseInNoCorrob = evaluatePageVerification({
+      issuer: { ...issuer, hq_city: null, hq_state_or_country: 'IN' },
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.ai/',
+        title: 'Acme Robotics',
+        text: 'Acme Robotics is working in robotics engineering.',
+      },
+    });
+    expect(lowercaseInNoCorrob.confidence).toBe('guess');
+
+    // Case 3c: Name match WITH exact legal company_name -> 'verified'
+    const verifiedLegal = evaluatePageVerification({
+      issuer: { ...issuer, hq_city: null, hq_state_or_country: null },
+      source: 'name_candidate',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acmerobotics.io/',
+        title: 'Acme Robotics Inc',
+        text: 'Copyright 2026 Acme Robotics Inc. All rights reserved.',
+      },
+    });
+    expect(verifiedLegal.confidence).toBe('verified');
+    expect(verifiedLegal.corroboratingSignals).toContain('legal_name');
+
+    // Case 4: SEC submissions website reachable + not parked -> 'verified'
+    const secVerified = evaluatePageVerification({
+      issuer,
+      source: 'sec_submissions',
+      page: {
+        ok: true,
+        httpStatus: 200,
+        upstreamStatus: 200,
+        finalUrl: 'https://acme-official.com/',
+        title: 'Official Product Portal',
+        text: 'Enterprise automation software platform with global deployment.',
+      },
+    });
+    expect(secVerified.confidence).toBe('verified');
+    expect(secVerified.corroboratingSignals).toEqual(['sec_submissions']);
+  });
+
+  it('runs end-to-end through live offline POST /v1/fetch with dedicated p32 static token, obeys robots.txt, enforces 50-call default & manual protection', async () => {
+    expect(DEFAULT_MAX_FETCH_CALLS_PER_RUN).toBe(50);
+    const db = await createThrowawayTestDb();
+
+    const secMockAgent = new MockAgent();
+    secMockAgent.disableNetConnect();
+    const secPool = secMockAgent.get('https://data.sec.gov');
+
+    const fetchMockAgent = new MockAgent();
+    fetchMockAgent.disableNetConnect();
+
+    const p32FetchToken = generateRawToken();
+    const tokenStore: TokenStore = {
+      async listActiveTokens() {
+        return [
+          {
+            caller_name: 'p32',
+            token_hash: hashToken(p32FetchToken),
+            requests_per_minute: 500,
+            render_budget_per_day: 0, // zero render budget; must succeed purely via static mode
+            allowed_modes: ['static'],
+            max_bytes: 5 * 1024 * 1024,
+            scopes: [],
+          },
+        ];
+      },
+    };
+
+    const config: AppConfig = {
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      databaseUrl: db.fetchUrl,
+      signalsRoDatabaseUrl: db.signalsRoUrl,
+      botInfoUrl: 'https://example.com/bot',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      defaultTimeoutMs: 5000,
+      renderDefaultTimeoutMs: 20000,
+      maxTimeoutMs: 30000,
+      defaultMaxBytes: 5 * 1024 * 1024,
+      maxDecompressedBytes: 20 * 1024 * 1024,
+      browserMaxConcurrent: 2,
+      browserMaxQueue: 10,
+      browserRecyclePages: 200,
+      browserRecycleMinutes: 30,
+      shotsDir: '/tmp/phase8-unused',
+      shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+      domainMinIntervalMs: 1,
+      robotsCacheTtlMs: 86_400_000,
+      metricsToken: generateRawToken(),
+    };
+
+    const allowRobots = 'User-agent: *\nAllow: /\n';
+    const disallowRobots = 'User-agent: *\nDisallow: /\n';
+
+    const mockHost = (origin: string, html: string, robots = allowRobots) => {
+      const p = fetchMockAgent.get(origin);
+      p.intercept({ path: '/robots.txt', method: 'GET' }).reply(200, robots).persist();
+      p.intercept({ path: '/', method: 'GET' })
+        .reply(200, html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+        .persist();
+    };
+
+    // 1. SEC submissions issuer (cik 0000100001)
+    secPool
+      .intercept({ path: '/submissions/CIK0000100001.json', method: 'GET' })
+      .reply(200, JSON.stringify({ website: 'https://sub-verified.example' }));
+    mockHost(
+      'https://sub-verified.example',
+      '<html><head><title>Portal</title></head><body><p>Authorized cloud infrastructure software.</p></body></html>',
+    );
+
+    // 2. Name + City match -> verified (cik 0000100002 -> acmerobotics.com)
+    secPool.intercept({ path: '/submissions/CIK0000100002.json', method: 'GET' }).reply(200, JSON.stringify({}));
+    mockHost(
+      'https://acmerobotics.com',
+      '<html><head><title>Acme Robotics</title></head><body><p>Acme Robotics in Austin, TX.</p></body></html>',
+    );
+
+    // 3. Name match WITHOUT corroboration -> guess (cik 0000100003 -> quietchip.ai)
+    secPool.intercept({ path: '/submissions/CIK0000100003.json', method: 'GET' }).reply(200, JSON.stringify({}));
+    mockHost(
+      'https://quietchip.ai',
+      '<html><head><title>QuietChip</title></head><body><p>QuietChip builds edge silicon modules.</p></body></html>',
+    );
+
+    // 4. Non-parked page with NO name match + parked .com -> none (domain stays NULL!)
+    secPool.intercept({ path: '/submissions/CIK0000100004.json', method: 'GET' }).reply(200, JSON.stringify({}));
+    mockHost(
+      'https://deltaoptics.com',
+      '<html><head><title>For Sale</title></head><body><p>This domain is for sale courtesy of marketplace.</p></body></html>',
+    );
+    mockHost(
+      'https://deltaoptics.io',
+      '<html><head><title>Bakery Blog</title></head><body><p>Sourdough bread recipes and oven baking tips.</p></body></html>',
+    );
+
+    // 5. Robots disallowed -> blocked by POST /v1/fetch -> none (domain stays NULL!)
+    secPool.intercept({ path: '/submissions/CIK0000100005.json', method: 'GET' }).reply(200, JSON.stringify({}));
+    mockHost(
+      'https://secretlabs.com',
+      '<html><head><title>Secret Labs Inc</title></head><body><p>Secret Labs Inc Austin TX</p></body></html>',
+      disallowRobots,
+    );
+
+    // 6. Cap-skipped issuer (never fetched when maxFetchCallsPerRun=6 hit)
+    secPool.intercept({ path: '/submissions/CIK0000100006.json', method: 'GET' }).reply(200, JSON.stringify({}));
+    mockHost(
+      'https://cappedco.com',
+      '<html><head><title>Capped Co</title></head><body><p>Capped Co software</p></body></html>',
+    );
+
+    const app = await buildServer({
+      config,
+      pool: db.fetchPool,
+      signalsRoPool: db.signalsRoPool,
+      tokenStore,
+      testHooks: {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 as const }],
+        createDispatcher: () => fetchMockAgent,
+      },
+    });
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+    const fetchBaseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      await db.signalsPool.query(
+        `UPDATE "signals".sec_rate_limit_state SET next_slot_at = '-infinity', pause_until = '-infinity' WHERE id = 1`,
+      );
+
+      // Seed DB with in-scope tech companies, a manual override row, a fund row (excluded), and a related person whose name must NEVER be searched!
+      const rows = [
+        ['0000100001-26-000001', '2026-11-11', '0000100001', 'Sub Verified Inc.', 'sub verified', 'Austin', 'TX', 'Other Technology', false, null, 'none', null],
+        ['0000100002-26-000001', '2026-11-10', '0000100002', 'Acme Robotics Inc.', 'acme robotics', 'Austin', 'TX', 'Other Technology', false, null, 'none', null],
+        ['0000100003-26-000001', '2026-11-09', '0000100003', 'QuietChip Labs Inc.', 'quietchip', 'Austin', 'TX', 'Semiconductors', false, null, 'none', null],
+        ['0000100004-26-000001', '2026-11-08', '0000100004', 'Delta Optics Corp.', 'delta optics', 'Austin', 'TX', 'Other Technology', false, null, 'none', null],
+        ['0000100005-26-000001', '2026-11-07', '0000100005', 'Secret Labs Inc.', 'secret labs', 'Austin', 'TX', 'Other Technology', false, null, 'none', null],
+        ['0000100006-26-000001', '2026-11-06', '0000100006', 'Capped Co Inc.', 'capped co', 'Austin', 'TX', 'Other Technology', false, null, 'none', null],
+        // Must NEVER be overwritten: manual source
+        ['0000100007-26-000001', '2026-11-05', '0000100007', 'Manual Co Inc.', 'manual co', 'Austin', 'TX', 'Other Technology', false, 'handpicked.example', 'verified', 'manual'],
+        // Fund excluded from tech verification scope
+        ['0000100008-26-000001', '2026-11-04', '0000100008', 'Venture Fund LP', 'venture fund', 'Austin', 'TX', 'Pooled Investment Fund', true, null, 'none', null],
+      ] as const;
+
+      for (const r of rows) {
+        const ins = await db.signalsPool.query<{ id: number }>(
+          `INSERT INTO "signals".funding_events
+             (accession_no, form_type, filed_date, cik, company_name, normalized_name,
+              hq_city, hq_state_or_country, industry_group, is_fund, looks_like_vehicle,
+              is_amendment, round_root_accession, orphan_amendment, raw_xml, source_url,
+              domain, domain_confidence, domain_source)
+           VALUES ($1, 'D', $2::date, $3, $4, $5, $6, $7, $8, $9, false, false, $1, false, '<edgarSubmission/>', 'https://www.sec.gov/x.xml', $10, $11, $12)
+           RETURNING id`,
+          [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]],
+        );
+        // Related person whose name must NEVER appear in DNS lookups!
+        await db.signalsPool.query(
+          `INSERT INTO "signals".funding_related_persons (event_id, name, roles) VALUES ($1, 'Zephaniah FounderName', ARRAY['Director'])`,
+          [ins.rows[0]!.id],
+        );
+      }
+
+      const dnsLookedUp: string[] = [];
+      const resolvable = new Set([
+        'acmerobotics.com',
+        'quietchip.ai',
+        'deltaoptics.com',
+        'deltaoptics.io',
+        'secretlabs.com',
+        'cappedco.com',
+      ]);
+
+      const edgarClient = new EdgarClient({
+        secUserAgent: 'NamekartPhase8Test/1.0 (ops@example.invalid)',
+        rateGate: createPgSecRateGate(db.signalsPool),
+        maxRps: 3,
+        testHooks: { createDispatcher: () => secMockAgent },
+      });
+
+      const report = await verifyCompanyDomains({
+        pool: db.signalsPool,
+        edgarClient,
+        fetchBaseUrl,
+        fetchToken: p32FetchToken,
+        maxFetchCallsPerRun: 6, // 1 + 1 + 1 + 2 + 1 = 6 calls; leaves 0000100006 skippedDueToFetchCap
+        testHooks: {
+          dnsLookup: async (hostname) => {
+            dnsLookedUp.push(hostname);
+            return resolvable.has(hostname);
+          },
+        },
+      });
+
+      // Proves related person's name was never turned into domain candidates
+      expect(dnsLookedUp.some((h) => h.includes('zephaniah') || h.includes('foundername'))).toBe(false);
+
+      expect(report.verifiedCount).toBe(2);
+      expect(report.guessCount).toBe(1);
+      expect(report.noneCount).toBe(2);
+      expect(report.fetchCallsUsed).toBe(6);
+      expect(report.skippedDueToFetchCap).toEqual(['0000100006-26-000001']);
+
+      // Verify exact DB state including NULL domain for 'none' and untouched 'manual' row
+      const dbState = await db.signalsPool.query<{
+        accession_no: string;
+        domain: string | null;
+        domain_confidence: string;
+        domain_source: string | null;
+      }>(
+        `SELECT accession_no, domain, domain_confidence, domain_source
+         FROM "signals".funding_events
+         ORDER BY cik`,
+      );
+      const byAcc = new Map(dbState.rows.map((r) => [r.accession_no, r]));
+      expect(byAcc.get('0000100001-26-000001')).toMatchObject({
+        domain: 'sub-verified.example',
+        domain_confidence: 'verified',
+        domain_source: 'sec_submissions',
+      });
+      expect(byAcc.get('0000100002-26-000001')).toMatchObject({
+        domain: 'acmerobotics.com',
+        domain_confidence: 'verified',
+        domain_source: 'name_candidate',
+      });
+      expect(byAcc.get('0000100003-26-000001')).toMatchObject({
+        domain: 'quietchip.ai',
+        domain_confidence: 'guess',
+        domain_source: 'name_candidate',
+      });
+      expect(byAcc.get('0000100004-26-000001')).toMatchObject({
+        domain: null,
+        domain_confidence: 'none',
+        domain_source: null,
+      });
+      expect(byAcc.get('0000100005-26-000001')).toMatchObject({
+        domain: null,
+        domain_confidence: 'none',
+        domain_source: null,
+      });
+      expect(byAcc.get('0000100007-26-000001')).toMatchObject({
+        domain: 'handpicked.example',
+        domain_confidence: 'verified',
+        domain_source: 'manual',
+      });
+
+      // Confirm fetches were logged under caller 'p32' via static mode only (0 renders)
+      const fetchLogs = await db.fetchPool.query<{ caller_name: string; mode_used: string }>(
+        `SELECT caller_name, mode_used FROM "fetch".fetch_logs WHERE caller_name = 'p32'`,
+      );
+      expect(fetchLogs.rowCount).toBe(6);
+      expect(fetchLogs.rows.every((l) => l.mode_used === 'static')).toBe(true);
+
+      await edgarClient.close();
+    } finally {
+      await app.close();
+      await secMockAgent.close();
+      await fetchMockAgent.close();
+      await db.drop();
+    }
+  });
+});

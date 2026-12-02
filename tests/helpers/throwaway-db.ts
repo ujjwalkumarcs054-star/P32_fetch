@@ -89,9 +89,13 @@ export async function createThrowawayTestDb(opts?: {
       signalsDbUser: signalsUser,
       signalsRoDbUser: signalsRoUser,
     });
-  } finally {
-    await migPool.end();
+  } catch (err) {
+    await migPool.end().catch(() => undefined);
+    await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`).catch(() => undefined);
+    await adminPool.end().catch(() => undefined);
+    throw err;
   }
+  await migPool.end();
 
   const signalsPool = createPool(signalsUrl);
   const signalsRoPool = createPool(signalsRoUrl);

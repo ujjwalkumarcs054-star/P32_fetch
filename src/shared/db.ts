@@ -38,8 +38,8 @@ export async function ensureRuntimeRolesAndSchemas(
     const dbIdent = escapeIdent(opts.postgresDb);
 
     await client.query('BEGIN');
-
-    // Create/harden runtime roles idempotently (no superuser, no schema/db creation).
+    // Serialize cluster-global role DDL across concurrent migrations / parallel test DB setup.
+    await client.query('SELECT pg_advisory_xact_lock(70329999)');
     const fetchExists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [
       opts.fetchDbUser,
     ]);
@@ -159,6 +159,8 @@ export async function grantRuntimeSchemaPrivileges(
     const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
 
     await client.query('BEGIN');
+    // Serialize cluster-global ALTER ROLE / GRANT across concurrent test DB setup.
+    await client.query('SELECT pg_advisory_xact_lock(70329999)');
 
     await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${fetchIdent}`);
     await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${fetchIdent}`);

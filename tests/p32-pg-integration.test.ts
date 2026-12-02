@@ -9,6 +9,7 @@ import {
   COLLECTOR_ADVISORY_LOCK_ID,
   countDailyIndexes,
   reconcileWeeklyIndex,
+  recordCollectorRun,
   verifyIndexVsDbCounts,
 } from '../src/p32/collector.js';
 import { countNewNonFundEvents, storeParsedFormD } from '../src/p32/dedupe.js';
@@ -521,5 +522,28 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       await adminPool.query(`DROP DATABASE IF EXISTS "${unmigratedDb}"`);
       await adminPool.end();
     }
+  });
+
+  it('sanitizes error_summary before writing directly into raw signals.collector_runs', async () => {
+    const rawSecretUrl = 'postgres://user:raw_write_secret@host/db';
+    await recordCollectorRun(db.signalsPool, {
+      day: '2026-10-08',
+      runType: 'daily',
+      status: 'aborted',
+      rowsByType: { D: 0 },
+      fetched: 0,
+      parsed: 0,
+      failed: 1,
+      durationMs: 12,
+      errorSummary: `Direct write failure ${rawSecretUrl}`,
+    });
+
+    const rawRes = await db.signalsPool.query<{ error_summary: string | null }>(
+      `SELECT error_summary FROM "signals".collector_runs WHERE day = '2026-10-08' ORDER BY id DESC LIMIT 1`,
+    );
+    const written = rawRes.rows[0]?.error_summary ?? '';
+    expect(written).not.toContain('raw_write_secret');
+    expect(written).not.toContain(rawSecretUrl);
+    expect(written).toContain('[REDACTED_DB_URL]');
   });
 });

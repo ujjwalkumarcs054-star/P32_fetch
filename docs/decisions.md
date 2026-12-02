@@ -135,4 +135,26 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 - **Resumable backfill (`src/p32/collector.ts` `runBackfill`, `scripts/backfill-p32.ts`):**
   - Shares `pg_try_advisory_lock(70320002)` and `createPgSecRateGate(signalsPool)` (`<= 3 req/s`). A day is skipped only when stored non-orphan rows in `"signals".funding_events` match the day's index count (`verifyIndexVsDbCounts`); partially ingested days are re-checked and only missing accessions are fetched.
 - **Dev-only Postgres host port override (`docker-compose.yml` vs `docker-compose.dev.yml`):**
-  - Production [docker-compose.yml](../docker-compose.yml) exposes **no** database port on the host. [docker-compose.dev.yml](../docker-compose.dev.yml) maps `"127.0.0.1:${POSTGRES_PORT:-15432}:5432"` strictly on loopback for local host tests/demos.
+  - Production [docker-compose.yml](../docker-compose.yml) exposes **no** database port on the host and uses **`docker-compose.yml` only** (never include `docker-compose.dev.yml` in production). [docker-compose.dev.yml](../docker-compose.dev.yml) maps `"127.0.0.1:${POSTGRES_PORT:-15432}:5432"` strictly on loopback for local host tests/demos.
+
+---
+
+## Phase 8 Implementation Notes, Domain Verification Rules & Patterns (P32)
+
+- **Scope & SEC live check status (`UNVERIFIED` until separate approval):**
+  - Phase 8 stays strictly **offline only** using synthetic fixtures and throwaway DBs (zero live `sec.gov` calls, zero real company website calls).
+  - Pre-approved **future** smallest live SEC check scope (`5–8 requests total`, NOT yet executed): 1 recent daily index (`form.YYYYMMDD.idx`), 2 `D` + 1 `D/A` `primary_doc.xml` fetches (plus up to 3 `-index.json` fallbacks), and 1 `https://data.sec.gov/submissions/CIK##########.json` lookup for one CIK from that index.
+- **Tech industry-group scope (`src/p32/domain-verify.ts`):**
+  - Targets `NOT is_fund`, `NOT orphan_amendment`, `NOT deleted_in_sec_index`, `COALESCE(domain_source, '') <> 'manual'`, where `industry_group` is one of: `Other Technology`, `Technology`, `Computers`, `Telecommunications`, `Semiconductors`, `Electronics`, `Biotechnology`.
+- **Fetch path, mode, token & caps:**
+  - Every candidate website fetch goes strictly through `POST /v1/fetch` with `mode: "static"` (no render fallback in Phase 8) using a dedicated `'p32'` caller token (`allowed_modes: ['static']`, created via `scripts/create-token.ts`).
+  - Candidate domains are derived strictly from company names (`normalized_name` -> at most **4** candidates: `.com`, `.ai`, `.io`, `.co`). **Related-person names are never used.**
+  - Default cap of `50` `POST /v1/fetch` calls per run (`maxFetchCallsPerRun`); companies beyond the cap are recorded in `skippedDueToFetchCap`.
+  - Code-only DNS pre-filter hook (`dnsLookup` in `DomainVerifyTestHooks`) is never read from env or config.
+- **Verification confidence rules (`src/p32/domain-verify.ts`):**
+  - **`verified`:** ONLY when domain comes from SEC `submissions` `website`/`investorWebsite` and the fetched page is HTTP 200 reachable and not parked/for-sale/placeholder, **OR** a company-name candidate page matches the company's name **and** at least one corroborating signal on the page (HQ city, HQ state code/name, or exact legal `company_name`).
+  - **`guess`:** Company-name match on a reachable, non-parked page without any corroborating signal.
+  - **`none`:** No name match (even if reachable and non-parked), parked/for-sale/placeholder, blocked, error, or unreachable. **Never stores a domain when confidence is `none` (`domain = NULL`, `domain_confidence = 'none'`).** Manually set rows (`domain_source = 'manual'`) are never overwritten.
+- **Parked / for-sale / placeholder detection patterns (review & extend before deploy):**
+  - **Marketplace/parking hosts (`PARKED_DOMAINS`):** `sedoparking.com`, `bodis.com`, `hugedomains.com`, `dan.com`, `afternic.com`, `parkingcrew.net`, `above.com`, `domainmarket.com`, `buydomains.com`, `undeveloped.com`, `brandbucket.com`, `squadhelp.com`, `atom.com`, `godaddy.com`, `namecheap.com`, `dynadot.com`, `sav.com`, `domainagents.com`.
+  - **Parked / for-sale / placeholder text & title patterns (`PARKED_TEXT_PATTERNS`):** `domain is for sale`, `this domain is for sale`, `domain name is for sale`, `buy this domain`, `inquire about this domain`, `make an offer on this domain`, `this domain has expired`, `this domain is parked`, `domain parked`, `parked free courtesy`, `courtesy of godaddy`, `sedo domain parking`, `get this domain`, `website coming soon`, `site coming soon`, `coming soon`, `under construction`, `page under construction`, `account suspended`, `welcome to nginx`, `apache2 ubuntu default page`, `apache2 debian default page`, `iis windows server`, `default web page`, `placeholder page`, `launching soon`.
