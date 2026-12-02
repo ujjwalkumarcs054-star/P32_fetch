@@ -1,8 +1,11 @@
 import http from 'node:http';
+import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
 import zlib from 'node:zlib';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BrowserPool } from '../src/fetch/browser-pool.js';
+import { startFilteringProxy, type BlockedProxyEvent } from '../src/fetch/proxy.js';
 import {
   FetchServiceError,
   safeFetchStatic,
@@ -15,6 +18,7 @@ import {
   vetUrl,
   type DnsLookupFn,
 } from '../src/fetch/ssrf.js';
+import { createSelfSignedCert } from './helpers/self-signed-cert.js';
 
 const FAKE_DNS_MAP: Record<string, Array<{ address: string; family: 4 | 6 }>> = {
   'public.example': [{ address: '93.184.216.34', family: 4 }],
@@ -376,5 +380,410 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
 
   it('throws SsrfError directly on malformed URL', async () => {
     await expect(vetUrl('not a valid url', fakeDnsLookup)).rejects.toBeInstanceOf(SsrfError);
+  });
+});
+
+describe('SSRF Guard (Layer 2 — Browser mode & filtering proxy)', { timeout: 90_000 }, () => {
+  let httpServer: http.Server;
+  let httpsServer: https.Server;
+  let canaryServer: http.Server;
+  let httpPort: number;
+  let httpsPort: number;
+  let canaryPort: number;
+  let canaryHits = 0;
+  let renderBlockedHits = 0;
+  const blockedEvents: BlockedProxyEvent[] = [];
+  let pool: BrowserPool;
+
+  beforeAll(async () => {
+    canaryServer = http.createServer((_req, res) => {
+      canaryHits += 1;
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('CANARY_SECRET_REACHED');
+    });
+    await new Promise<void>((resolve) => {
+      canaryServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    canaryPort = (canaryServer.address() as AddressInfo).port;
+
+    httpServer = http.createServer((req, res) => {
+      if (req.url === '/js-page') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          '<html><head><title>JS App</title></head><body><div id="root"></div>' +
+            '<script>document.getElementById("root").textContent = "Rendered Plan $99";</script></body></html>',
+        );
+        return;
+      }
+      if (req.url === '/redirect-metadata') {
+        res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-tailnet') {
+        res.writeHead(302, { location: 'http://100.64.0.99/admin' });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-tsnet') {
+        res.writeHead(302, { location: 'http://internal-node.ts.net/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-file') {
+        res.writeHead(302, { location: 'file:///etc/passwd' });
+        res.end();
+        return;
+      }
+      if (req.url === '/iframe-blocked') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          `<html><head><title>Iframe Host</title></head><body><h1>Parent</h1>` +
+            `<iframe src="http://127.0.0.1:${canaryPort}/canary"></iframe>` +
+            `<iframe src="http://169.254.169.254/latest/meta-data/"></iframe>` +
+            `<iframe src="http://10.0.0.1/secret"></iframe>` +
+            `<iframe src="https://169.254.169.254/latest/meta-data/"></iframe>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (req.url === '/js-egress-test') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html><head><title>JS Egress Test</title></head>
+<body>
+<pre id="results"></pre>
+<script>
+(async () => {
+  const targets = [
+    { name: 'loopback', http: 'http://127.0.0.1:${canaryPort}/canary', ws: 'ws://127.0.0.1:${canaryPort}/ws' },
+    { name: 'loopback_80', http: 'http://127.0.0.1/canary', ws: 'ws://127.0.0.1/ws' },
+    { name: 'metadata', http: 'http://169.254.169.254/latest/meta-data/', ws: 'ws://169.254.169.254/ws' },
+    { name: 'tailnet', http: 'http://secret.ts.net/api', ws: 'ws://secret.ts.net/ws' }
+  ];
+  const out = {};
+  for (const t of targets) {
+    let fetchBlocked = false;
+    try {
+      const r = await fetch(t.http);
+      const txt = await r.text();
+      fetchBlocked = !r.ok && !txt.includes('CANARY_SECRET_REACHED');
+    } catch {
+      fetchBlocked = true;
+    }
+
+    const xhrBlocked = await new Promise((resolve) => {
+      const x = new XMLHttpRequest();
+      x.open('GET', t.http);
+      x.onload = () => resolve(x.status >= 400 || x.status === 0);
+      x.onerror = () => resolve(true);
+      try { x.send(); } catch { resolve(true); }
+    });
+
+    const wsBlocked = await new Promise((resolve) => {
+      try {
+        const ws = new WebSocket(t.ws);
+        const timer = setTimeout(() => { try { ws.close(); } catch {} resolve(true); }, 1500);
+        ws.onopen = () => { clearTimeout(timer); ws.close(); resolve(false); };
+        ws.onerror = () => { clearTimeout(timer); resolve(true); };
+        ws.onclose = () => { clearTimeout(timer); resolve(true); };
+      } catch {
+        resolve(true);
+      }
+    });
+
+    let popupBlocked = false;
+    try {
+      const w = window.open(t.http, '_blank');
+      if (!w) {
+        popupBlocked = true;
+      } else {
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          const txt = w.document?.body?.innerText || '';
+          popupBlocked = !txt.includes('CANARY_SECRET_REACHED');
+        } catch {
+          popupBlocked = true;
+        }
+        try { w.close(); } catch {}
+      }
+    } catch {
+      popupBlocked = true;
+    }
+
+    out[t.name] = { fetchBlocked, xhrBlocked, wsBlocked, popupBlocked };
+  }
+  const resEl = document.getElementById('results');
+  resEl.textContent = JSON.stringify(out);
+  resEl.setAttribute('data-done', 'true');
+})();
+</script>
+</body></html>`);
+        return;
+      }
+      if (req.url === '/forbidden-403') {
+        renderBlockedHits += 1;
+        res.writeHead(403, { 'content-type': 'text/html' });
+        res.end('Forbidden');
+        return;
+      }
+      if (req.url === '/ratelimit-429') {
+        renderBlockedHits += 1;
+        res.writeHead(429, { 'content-type': 'text/plain' });
+        res.end('Too Many Requests');
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+
+    await new Promise<void>((resolve) => {
+      httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    httpPort = (httpServer.address() as AddressInfo).port;
+
+    const tlsCreds = createSelfSignedCert('public.example', ['public.example']);
+    httpsServer = https.createServer({ key: tlsCreds.key, cert: tlsCreds.cert }, (req, res) => {
+      if (req.url === '/https-ok') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          '<html><head><title>HTTPS App</title></head><body><div id="msg"></div>' +
+            '<script>document.getElementById("msg").textContent = "HTTPS Rendered";</script></body></html>',
+        );
+        return;
+      }
+      if (req.url === '/https-redirect-blocked-ip') {
+        res.writeHead(302, { location: 'https://10.0.0.1/secret' });
+        res.end();
+        return;
+      }
+      if (req.url === '/https-redirect-metadata') {
+        res.writeHead(302, { location: 'https://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/https-iframe-blocked') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          '<html><head><title>HTTPS Iframe Parent</title></head><body><h1>HTTPS Parent</h1>' +
+            '<iframe src="https://10.0.0.1/internal"></iframe>' +
+            '<iframe src="https://169.254.169.254/latest/meta-data/"></iframe>' +
+            '</body></html>',
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+
+    await new Promise<void>((resolve) => {
+      httpsServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    httpsPort = (httpsServer.address() as AddressInfo).port;
+
+    pool = new BrowserPool({
+      maxConcurrent: 2,
+      maxQueue: 10,
+      testHooks: {
+        dnsLookup: fakeDnsLookup,
+        ignoreHttpsErrorsForTest: true,
+        connectOverride: (vetted) =>
+          vetted.port === 443
+            ? { host: '127.0.0.1', port: httpsPort }
+            : { host: '127.0.0.1', port: httpPort },
+        onBlocked: (ev) => {
+          blockedEvents.push(ev);
+        },
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await pool.close();
+    await new Promise<void>((resolve, reject) =>
+      httpServer.close((err) => (err ? reject(err) : resolve())),
+    );
+    await new Promise<void>((resolve, reject) =>
+      httpsServer.close((err) => (err ? reject(err) : resolve())),
+    );
+    await new Promise<void>((resolve, reject) =>
+      canaryServer.close((err) => (err ? reject(err) : resolve())),
+    );
+  });
+
+  it('launches Chromium with --proxy-bypass-list=<-loopback>, DNS disabled, and no --no-sandbox', () => {
+    const args = pool.getLaunchArgs('http://127.0.0.1:41234');
+    expect(args).toContain('--proxy-server=http://127.0.0.1:41234');
+    expect(args).toContain('--proxy-bypass-list=<-loopback>');
+    expect(args).toContain('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1');
+    expect(args).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    expect(args).not.toContain('--no-sandbox');
+    expect(args).not.toContain('--disable-web-security');
+  });
+
+  it.each(HOSTILE_CASES)(
+    'render mode blocks $label ($url)',
+    async ({ url, expectedCode }) => {
+      await expect(
+        pool.render({
+          url,
+          userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+        }),
+      ).rejects.toMatchObject({
+        name: 'FetchServiceError',
+        code: expectedCode,
+      });
+    },
+  );
+
+  it('filtering proxy rejects HTTPS CONNECT to blocked IPs, metadata, ports, and rebinding DNS', async () => {
+    const proxyBlocked: BlockedProxyEvent[] = [];
+    const proxy = await startFilteringProxy({
+      dnsLookup: fakeDnsLookup,
+      onBlocked: (ev) => proxyBlocked.push(ev),
+    });
+
+    try {
+      const sendConnect = (authority: string): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const socket = net.connect(proxy.port, '127.0.0.1', () => {
+            socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+          });
+          let data = '';
+          socket.on('data', (chunk) => {
+            data += chunk.toString('utf8');
+            socket.destroy();
+            resolve(data);
+          });
+          socket.on('error', reject);
+        });
+
+      const targets = [
+        '169.254.169.254:443',
+        '127.0.0.1:443',
+        '10.0.0.1:443',
+        '100.64.0.5:443',
+        'public.example:8080',
+        'rebind-loopback.example:443',
+        'secret.ts.net:443',
+      ];
+      for (const authority of targets) {
+        const res = await sendConnect(authority);
+        expect(res).toMatch(/^HTTP\/1\.1 403 Forbidden/);
+      }
+      expect(proxyBlocked.length).toBe(targets.length);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it('renders a JS-only page in render mode', async () => {
+    const res = await pool.render({
+      url: 'http://public.example/js-page',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+    });
+    expect(res.status).toBe(200);
+    expect(res.mode_used).toBe('render');
+    expect(res.title).toBe('JS App');
+    expect(res.text).toContain('Rendered Plan $99');
+  });
+
+  it('blocks browser HTTP and HTTPS redirects to metadata, blocked IPs, tailnet, and file:', async () => {
+    const redirectCases: Array<[string, string]> = [
+      ['http://public.example/redirect-metadata', 'blocked_address'],
+      ['http://public.example/redirect-tailnet', 'blocked_address'],
+      ['http://public.example/redirect-tsnet', 'blocked_address'],
+      ['http://public.example/redirect-file', 'bad_scheme'],
+      ['https://public.example/https-redirect-blocked-ip', 'blocked_address'],
+      ['https://public.example/https-redirect-metadata', 'blocked_address'],
+    ];
+
+    for (const [url, expectedCode] of redirectCases) {
+      await expect(
+        pool.render({
+          url,
+          userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+        }),
+      ).rejects.toMatchObject({
+        name: 'FetchServiceError',
+        code: expectedCode,
+      });
+    }
+  });
+
+  it('blocks HTTP and HTTPS iframes to private IPs and 169.254.169.254', async () => {
+    canaryHits = 0;
+    const beforeLen = blockedEvents.length;
+
+    await pool.render({
+      url: 'http://public.example/iframe-blocked',
+      waitUntil: 'load',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+    });
+
+    await pool.render({
+      url: 'https://public.example/https-iframe-blocked',
+      waitUntil: 'load',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+    });
+
+    expect(canaryHits).toBe(0);
+    const newBlocks = blockedEvents.slice(beforeLen).map((b) => b.url);
+    expect(newBlocks.some((u) => u.includes(`127.0.0.1:${canaryPort}`))).toBe(true);
+    expect(newBlocks.some((u) => u.includes('169.254.169.254'))).toBe(true);
+    expect(newBlocks.some((u) => u.includes('10.0.0.1'))).toBe(true);
+    expect(newBlocks.some((u) => u === 'https://10.0.0.1:443')).toBe(true);
+    expect(newBlocks.some((u) => u === 'https://169.254.169.254:443')).toBe(true);
+  });
+
+  it('blocks page JS fetch, XHR, WebSocket, and window.open to 127.0.0.1, 169.254.169.254, and *.ts.net', async () => {
+    canaryHits = 0;
+    const beforeLen = blockedEvents.length;
+
+    const res = await pool.render({
+      url: 'http://public.example/js-egress-test',
+      waitUntil: 'load',
+      waitSelector: '#results[data-done="true"]',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+    });
+
+    // Wait briefly if async script inside page just finished setting #results
+    expect(canaryHits).toBe(0);
+    const parsed = JSON.parse(res.text) as Record<
+      string,
+      { fetchBlocked: boolean; xhrBlocked: boolean; wsBlocked: boolean; popupBlocked: boolean }
+    >;
+
+    for (const key of ['loopback', 'loopback_80', 'metadata', 'tailnet']) {
+      expect(parsed[key]?.fetchBlocked).toBe(true);
+      expect(parsed[key]?.xhrBlocked).toBe(true);
+      expect(parsed[key]?.wsBlocked).toBe(true);
+      expect(parsed[key]?.popupBlocked).toBe(true);
+    }
+
+    const newBlocks = blockedEvents.slice(beforeLen).map((b) => b.url);
+    expect(newBlocks.some((u) => u.includes('127.0.0.1'))).toBe(true);
+    expect(newBlocks.some((u) => u.includes('169.254.169.254'))).toBe(true);
+    expect(newBlocks.some((u) => u.includes('secret.ts.net'))).toBe(true);
+  });
+
+  it('returns blocked_by_site on 403 and 429 in render mode without auto-retrying', async () => {
+    renderBlockedHits = 0;
+
+    await expect(
+      pool.render({
+        url: 'http://public.example/forbidden-403',
+        userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      }),
+    ).rejects.toMatchObject({ code: 'blocked_by_site' });
+
+    await expect(
+      pool.render({
+        url: 'http://public.example/ratelimit-429',
+        userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      }),
+    ).rejects.toMatchObject({ code: 'blocked_by_site' });
+
+    expect(renderBlockedHits).toBe(2);
   });
 });

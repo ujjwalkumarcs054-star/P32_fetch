@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
-import * as cheerio from 'cheerio';
 import { Agent, type Dispatcher } from 'undici';
+import {
+  extractContent,
+  FetchServiceError,
+  isBotChallengeResponse,
+  sha256Prefixed,
+  type FetchErrorCode,
+  type IncludeField,
+} from './extract.js';
 import {
   SsrfError,
   systemDnsLookup,
@@ -11,30 +18,7 @@ import {
   type VettedTarget,
 } from './ssrf.js';
 
-export type FetchErrorCode =
-  | 'blocked_address'
-  | 'bad_scheme'
-  | 'robots_disallowed'
-  | 'timeout'
-  | 'too_large'
-  | 'blocked_by_site'
-  | 'rate_limited'
-  | 'pool_busy'
-  | 'render_failed';
-
-export class FetchServiceError extends Error {
-  readonly code: FetchErrorCode;
-  readonly httpStatus: number;
-
-  constructor(code: FetchErrorCode, message: string, httpStatus = 400) {
-    super(message);
-    this.name = 'FetchServiceError';
-    this.code = code;
-    this.httpStatus = httpStatus;
-  }
-}
-
-export type IncludeField = 'text' | 'html' | 'links' | 'meta';
+export { FetchServiceError, type FetchErrorCode, type IncludeField };
 
 export interface SafeFetchRequest {
   url: string;
@@ -89,12 +73,7 @@ export interface SafeFetchTestHooks {
 }
 
 const MAX_REDIRECTS = 5;
-const MAX_EXTRACTED_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB extracted text cap
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
-function sha256Prefixed(input: string | Buffer): string {
-  return `sha256:${crypto.createHash('sha256').update(input).digest('hex')}`;
-}
 
 function createPinnedDispatcher(vetted: VettedTarget, timeoutMs: number): Agent {
   return new Agent({
@@ -120,27 +99,6 @@ function normalizeHeaders(
     out[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : value;
   }
   return out;
-}
-
-function isBotChallengeResponse(status: number, headers: Record<string, string>, bodyText: string): boolean {
-  // Guardrail 8: No auto-retry on 403, 429, or bot challenges -> return blocked_by_site and stop.
-  if (status === 403 || status === 429) {
-    return true;
-  }
-  if (headers['cf-mitigated']?.toLowerCase().includes('challenge')) {
-    return true;
-  }
-  if (status === 503 && bodyText.length < 32_768) {
-    const lower = bodyText.toLowerCase();
-    if (
-      lower.includes('just a moment') ||
-      lower.includes('cf-browser-verification') ||
-      lower.includes('enable javascript and cookies to continue')
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 async function readStreamWithCaps(
@@ -248,81 +206,6 @@ async function readStreamWithCaps(
       fail(err);
     });
   });
-}
-
-function extractContent(
-  rawBody: string,
-  contentType: string,
-  includeSet: Set<IncludeField>,
-): {
-  title: string | null;
-  text: string;
-  truncated: boolean;
-  html: string | null;
-  links?: Array<{ href: string; text: string }>;
-  meta?: Record<string, string>;
-} {
-  const isHtml =
-    contentType.includes('text/html') || contentType.includes('application/xhtml+xml');
-
-  let title: string | null = null;
-  let extractedText = rawBody;
-  let links: Array<{ href: string; text: string }> | undefined;
-  let meta: Record<string, string> | undefined;
-
-  if (isHtml) {
-    const $ = cheerio.load(rawBody);
-    const rawTitle = $('title').first().text().trim();
-    title = rawTitle.length > 0 ? rawTitle : null;
-
-    if (includeSet.has('links')) {
-      links = [];
-      $('a[href]').each((_, el) => {
-        const href = $(el).attr('href')?.trim();
-        if (href) {
-          links!.push({
-            href,
-            text: $(el).text().replace(/\s+/g, ' ').trim(),
-          });
-        }
-      });
-    }
-
-    if (includeSet.has('meta')) {
-      meta = {};
-      $('meta').each((_, el) => {
-        const key = $(el).attr('name')?.trim() || $(el).attr('property')?.trim();
-        const content = $(el).attr('content');
-        if (key && content !== undefined) {
-          meta![key] = content;
-        }
-      });
-    }
-
-    $('script, style, noscript').remove();
-    extractedText = $('body').text() || $.root().text();
-    extractedText = extractedText
-      .split(/\r?\n/)
-      .map((line) => line.replace(/\s+/g, ' ').trim())
-      .filter((line) => line.length > 0)
-      .join('\n');
-  }
-
-  let truncated = false;
-  const textBuffer = Buffer.from(extractedText, 'utf8');
-  if (textBuffer.length > MAX_EXTRACTED_TEXT_BYTES) {
-    extractedText = textBuffer.subarray(0, MAX_EXTRACTED_TEXT_BYTES).toString('utf8');
-    truncated = true;
-  }
-
-  return {
-    title,
-    text: extractedText,
-    truncated,
-    html: includeSet.has('html') ? rawBody : null,
-    ...(links !== undefined ? { links } : {}),
-    ...(meta !== undefined ? { meta } : {}),
-  };
 }
 
 /**

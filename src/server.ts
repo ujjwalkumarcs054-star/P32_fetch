@@ -4,10 +4,11 @@ import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { loadConfig, type AppConfig } from './config.js';
-import { createPgTokenStore, type TokenStore } from './shared/auth.js';
-import { createPool, healthCheckDb, runMigrations } from './shared/db.js';
+import { BrowserPool, type BrowserPoolTestHooks } from './fetch/browser-pool.js';
 import { registerFetchRoutes } from './fetch/routes.js';
 import type { SafeFetchTestHooks } from './fetch/safe-fetch.js';
+import { createPgTokenStore, type TokenStore } from './shared/auth.js';
+import { createPool, healthCheckDb, runMigrations } from './shared/db.js';
 
 export interface BuildServerOptions {
   config: AppConfig;
@@ -15,6 +16,8 @@ export interface BuildServerOptions {
   tokenStore?: TokenStore;
   healthCheck?: () => Promise<boolean>;
   testHooks?: SafeFetchTestHooks;
+  browserTestHooks?: BrowserPoolTestHooks;
+  browserPool?: BrowserPool;
 }
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
@@ -34,6 +37,25 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     options.healthCheck ??
     (options.pool ? () => healthCheckDb(options.pool!) : async () => true);
 
+  const ownsBrowserPool = !options.browserPool;
+  const browserPool =
+    options.browserPool ??
+    new BrowserPool({
+      maxConcurrent: options.config.browserMaxConcurrent,
+      maxQueue: options.config.browserMaxQueue,
+      defaultRenderTimeoutMs: options.config.renderDefaultTimeoutMs,
+      maxRenderTimeoutMs: options.config.maxTimeoutMs,
+      recyclePages: options.config.browserRecyclePages,
+      recycleMs: options.config.browserRecycleMinutes * 60 * 1000,
+      ...(options.browserTestHooks ? { testHooks: options.browserTestHooks } : {}),
+    });
+
+  if (ownsBrowserPool) {
+    app.addHook('onClose', async () => {
+      await browserPool.close();
+    });
+  }
+
   app.get('/healthz', async (_request, reply) => {
     const dbOk = await checkDb();
     if (!dbOk) {
@@ -46,6 +68,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     config: options.config,
     pool: options.pool,
     tokenStore,
+    browserPool,
     ...(options.testHooks ? { testHooks: options.testHooks } : {}),
   });
 
@@ -56,8 +79,8 @@ async function start(): Promise<void> {
   const config = loadConfig();
   const pool = createPool(config.databaseUrl);
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const candidateDist = path.resolve(__dirname, '../../migrations');
   const candidateSrc = path.resolve(__dirname, '../migrations');
+  const candidateDist = path.resolve(__dirname, '../../migrations');
   const migrationsDir = fs.existsSync(candidateSrc) ? candidateSrc : candidateDist;
 
   await runMigrations(pool, migrationsDir);

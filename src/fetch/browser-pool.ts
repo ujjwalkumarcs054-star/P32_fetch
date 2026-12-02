@@ -1,0 +1,516 @@
+import crypto from 'node:crypto';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import {
+  extractContent,
+  FetchServiceError,
+  isBotChallengeResponse,
+  sha256Prefixed,
+  type IncludeField,
+} from './extract.js';
+import {
+  startFilteringProxy,
+  type BlockedProxyEvent,
+  type FilteringProxy,
+  type FilteringProxyTestHooks,
+} from './proxy.js';
+import { SsrfError, systemDnsLookup, vetUrl, type DnsLookupFn } from './ssrf.js';
+
+export type WaitUntilOption = 'domcontentloaded' | 'load' | 'networkidle';
+
+export interface RenderRequest {
+  url: string;
+  waitUntil?: WaitUntilOption;
+  waitSelector?: string;
+  include?: IncludeField[];
+  maxBytes?: number;
+  timeoutMs?: number;
+  userAgent: string;
+}
+
+export interface RenderResult {
+  id: string;
+  requested_url: string;
+  final_url: string;
+  redirects: string[];
+  status: number;
+  mode_used: 'render';
+  content_type: string;
+  bytes: number;
+  truncated: boolean;
+  fetched_at: string;
+  timing_ms: {
+    dns: number;
+    total: number;
+  };
+  title: string | null;
+  text: string;
+  html: string | null;
+  links?: Array<{ href: string; text: string }>;
+  meta?: Record<string, string>;
+  content_hash: string;
+  text_hash: string;
+}
+
+export interface BrowserPoolTestHooks extends FilteringProxyTestHooks {
+  ignoreHttpsErrorsForTest?: boolean;
+}
+
+export interface BrowserPoolOptions {
+  maxConcurrent?: number;
+  maxQueue?: number;
+  defaultRenderTimeoutMs?: number;
+  maxRenderTimeoutMs?: number;
+  recyclePages?: number;
+  recycleMs?: number;
+  testHooks?: BrowserPoolTestHooks;
+}
+
+export interface BrowserPoolStats {
+  activeCount: number;
+  queueLength: number;
+  pagesRendered: number;
+  recycleCount: number;
+  proxyPort: number;
+}
+
+const DEFAULT_MAX_CONCURRENT = 2;
+const DEFAULT_MAX_QUEUE = 10;
+const DEFAULT_RENDER_TIMEOUT_MS = 20_000;
+const DEFAULT_MAX_RENDER_TIMEOUT_MS = 30_000;
+const DEFAULT_RECYCLE_PAGES = 200;
+const DEFAULT_RECYCLE_MS = 30 * 60 * 1000;
+
+export class BrowserPool {
+  private readonly maxConcurrent: number;
+  private readonly maxQueue: number;
+  private readonly defaultRenderTimeoutMs: number;
+  private readonly maxRenderTimeoutMs: number;
+  private readonly recyclePages: number;
+  private readonly recycleMs: number;
+  private readonly testHooks: BrowserPoolTestHooks | undefined;
+  private readonly dnsLookup: DnsLookupFn;
+
+  private proxy: FilteringProxy | null = null;
+  private browser: Browser | null = null;
+  private browserLaunchPromise: Promise<Browser> | null = null;
+  private browserLaunchedAt = 0;
+  private pagesSinceLaunch = 0;
+  private needsRecycle = false;
+  private recycleCount = 0;
+  private closed = false;
+
+  private activeCount = 0;
+  private readonly waitQueue: Array<() => void> = [];
+  private readonly recentBlockedEvents: BlockedProxyEvent[] = [];
+
+  constructor(options: BrowserPoolOptions = {}) {
+    this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
+    this.maxQueue = options.maxQueue ?? DEFAULT_MAX_QUEUE;
+    this.defaultRenderTimeoutMs = options.defaultRenderTimeoutMs ?? DEFAULT_RENDER_TIMEOUT_MS;
+    this.maxRenderTimeoutMs = options.maxRenderTimeoutMs ?? DEFAULT_MAX_RENDER_TIMEOUT_MS;
+    this.recyclePages = options.recyclePages ?? DEFAULT_RECYCLE_PAGES;
+    this.recycleMs = options.recycleMs ?? DEFAULT_RECYCLE_MS;
+    this.testHooks = options.testHooks;
+    this.dnsLookup = options.testHooks?.dnsLookup ?? systemDnsLookup;
+  }
+
+  getLaunchArgs(proxyUrl: string): string[] {
+    // Defense in depth:
+    // - --proxy-bypass-list=<-loopback> forces 127.0.0.1/localhost through the filtering proxy.
+    // - --host-resolver-rules blocks Chromium's own DNS resolver except for connecting to the proxy on 127.0.0.1.
+    // - No --no-sandbox or --disable-web-security.
+    return [
+      `--proxy-server=${proxyUrl}`,
+      '--proxy-bypass-list=<-loopback>',
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--disable-background-networking',
+      '--disable-default-apps',
+      '--disable-sync',
+      '--metrics-recording-only',
+      '--no-first-run',
+    ];
+  }
+
+  getStats(): BrowserPoolStats {
+    return {
+      activeCount: this.activeCount,
+      queueLength: this.waitQueue.length,
+      pagesRendered: this.pagesSinceLaunch,
+      recycleCount: this.recycleCount,
+      proxyPort: this.proxy?.port ?? 0,
+    };
+  }
+
+  getRecentBlockedEvents(): BlockedProxyEvent[] {
+    return [...this.recentBlockedEvents];
+  }
+
+  async ensureStarted(): Promise<void> {
+    if (this.closed) {
+      throw new FetchServiceError('render_failed', 'BrowserPool is closed', 503);
+    }
+    if (!this.proxy) {
+      const hooks: FilteringProxyTestHooks = {
+        ...(this.testHooks?.dnsLookup ? { dnsLookup: this.testHooks.dnsLookup } : {}),
+        ...(this.testHooks?.connectOverride
+          ? { connectOverride: this.testHooks.connectOverride }
+          : {}),
+        onBlocked: (event) => {
+          this.recentBlockedEvents.push(event);
+          if (this.recentBlockedEvents.length > 200) {
+            this.recentBlockedEvents.shift();
+          }
+          this.testHooks?.onBlocked?.(event);
+        },
+      };
+      this.proxy = await startFilteringProxy(hooks);
+    }
+  }
+
+  private async getOrLaunchBrowser(): Promise<Browser> {
+    await this.ensureStarted();
+
+    const shouldRecycle =
+      this.needsRecycle ||
+      this.pagesSinceLaunch >= this.recyclePages ||
+      (this.browser !== null && Date.now() - this.browserLaunchedAt >= this.recycleMs);
+
+    if (shouldRecycle && this.browser && this.activeCount === 0) {
+      await this.recycleBrowser();
+    }
+
+    if (this.browser && this.browser.isConnected()) {
+      return this.browser;
+    }
+
+    if (this.browserLaunchPromise) {
+      return this.browserLaunchPromise;
+    }
+
+    const proxyUrl = this.proxy!.url;
+    this.browserLaunchPromise = chromium
+      .launch({
+        headless: true,
+        args: this.getLaunchArgs(proxyUrl),
+      })
+      .then((launched) => {
+        this.browser = launched;
+        this.browserLaunchedAt = Date.now();
+        this.pagesSinceLaunch = 0;
+        this.needsRecycle = false;
+        launched.on('disconnected', () => {
+          if (this.browser === launched) {
+            this.browser = null;
+          }
+        });
+        return launched;
+      })
+      .finally(() => {
+        this.browserLaunchPromise = null;
+      });
+
+    return this.browserLaunchPromise;
+  }
+
+  private async recycleBrowser(): Promise<void> {
+    const old = this.browser;
+    this.browser = null;
+    this.needsRecycle = false;
+    this.pagesSinceLaunch = 0;
+    if (old) {
+      this.recycleCount += 1;
+      await old.close().catch(() => {});
+    }
+  }
+
+  private async acquireSlot(): Promise<void> {
+    if (this.activeCount < this.maxConcurrent) {
+      this.activeCount += 1;
+      return;
+    }
+    if (this.waitQueue.length >= this.maxQueue) {
+      throw new FetchServiceError(
+        'pool_busy',
+        `Browser pool busy (${this.activeCount} active, ${this.waitQueue.length} queued)`,
+        429,
+        5,
+      );
+    }
+    await new Promise<void>((resolve) => {
+      this.waitQueue.push(resolve);
+    });
+    this.activeCount += 1;
+  }
+
+  private releaseSlot(): void {
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    const next = this.waitQueue.shift();
+    if (next) {
+      next();
+    } else if (
+      this.activeCount === 0 &&
+      (this.needsRecycle ||
+        this.pagesSinceLaunch >= this.recyclePages ||
+        (this.browser !== null && Date.now() - this.browserLaunchedAt >= this.recycleMs))
+    ) {
+      void this.recycleBrowser();
+    }
+  }
+
+  async render(request: RenderRequest): Promise<RenderResult> {
+    const totalStart = performance.now();
+
+    // Layer 1 pre-vetting for immediate bad_scheme / blocked_address rejection
+    let initialVetted;
+    try {
+      initialVetted = await vetUrl(request.url, this.dnsLookup);
+    } catch (err) {
+      if (err instanceof SsrfError) {
+        throw new FetchServiceError(err.code, err.message, 400);
+      }
+      throw err;
+    }
+
+    await this.acquireSlot();
+    const blockedBaseline = this.recentBlockedEvents.length;
+    let context: BrowserContext | null = null;
+    let page: Page | null = null;
+
+    try {
+      const browser = await this.getOrLaunchBrowser();
+      this.pagesSinceLaunch += 1;
+
+      const timeoutMs = Math.min(
+        request.timeoutMs ?? this.defaultRenderTimeoutMs,
+        this.maxRenderTimeoutMs,
+      );
+      const maxWireBytes = request.maxBytes ?? 5 * 1024 * 1024;
+
+      context = await browser.newContext({
+        userAgent: request.userAgent,
+        acceptDownloads: false,
+        permissions: [],
+        ignoreHTTPSErrors: Boolean(this.testHooks?.ignoreHttpsErrorsForTest),
+        viewport: { width: 1280, height: 800 },
+      });
+
+      // Block non-http/https schemes inside the browser (file:, chrome:, view-source:, etc.)
+      await context.route('**/*', async (route) => {
+        const reqUrl = route.request().url();
+        const lower = reqUrl.toLowerCase();
+        if (
+          lower.startsWith('http://') ||
+          lower.startsWith('https://') ||
+          lower === 'about:blank'
+        ) {
+          await route.continue();
+        } else {
+          await route.abort('accessdenied');
+        }
+      });
+
+      page = await context.newPage();
+      page.setDefaultTimeout(timeoutMs);
+      page.setDefaultNavigationTimeout(timeoutMs);
+
+      const redirects: string[] = [];
+      let totalObservedBytes = 0;
+      let sizeExceeded = false;
+      let mainFrameBlockedProxyBody: { error?: string; message?: string } | null = null;
+
+      page.on('response', (res) => {
+        const req = res.request();
+        const status = res.status();
+        const headers = res.headers();
+
+        if (req.isNavigationRequest() && req.frame() === page?.mainFrame()) {
+          if (status >= 300 && status < 400 && headers['location']) {
+            try {
+              redirects.push(new URL(headers['location'], res.url()).toString());
+            } catch {
+              redirects.push(headers['location']);
+            }
+          }
+          if (status === 403 && headers['content-type']?.includes('application/json')) {
+            void res
+              .json()
+              .then((json: unknown) => {
+                if (json && typeof json === 'object') {
+                  mainFrameBlockedProxyBody = json as { error?: string; message?: string };
+                }
+              })
+              .catch(() => {});
+          }
+        }
+
+        const contentLength = Number.parseInt(headers['content-length'] ?? '0', 10);
+        if (Number.isFinite(contentLength) && contentLength > 0) {
+          totalObservedBytes += contentLength;
+          if (totalObservedBytes > maxWireBytes) {
+            sizeExceeded = true;
+          }
+        }
+      });
+
+      let mainResponse;
+      try {
+        mainResponse = await page.goto(request.url, {
+          waitUntil: request.waitUntil ?? 'load',
+          timeout: timeoutMs,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('timeout')) {
+          this.needsRecycle = true;
+          throw new FetchServiceError('timeout', `Render timed out after ${timeoutMs}ms`, 504);
+        }
+
+        // Check if proxy rejected a redirect or target (e.g. CONNECT 403 / ERR_TUNNEL_CONNECTION_FAILED)
+        const newBlocked = this.recentBlockedEvents.slice(blockedBaseline);
+        const navBlock = newBlocked.find((ev) => ev.method === 'CONNECT' || ev.method === 'GET');
+        if (navBlock) {
+          const code = navBlock.code === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
+          throw new FetchServiceError(code, navBlock.message, 400);
+        }
+
+        // Fallback: re-vet last redirect hop if one was recorded
+        const lastRedirect = redirects[redirects.length - 1];
+        if (lastRedirect) {
+          try {
+            await vetUrl(lastRedirect, this.dnsLookup);
+          } catch (vetErr) {
+            if (vetErr instanceof SsrfError) {
+              throw new FetchServiceError(vetErr.code, vetErr.message, 400);
+            }
+          }
+        }
+
+        if (
+          msg.includes('ERR_ACCESS_DENIED') ||
+          msg.includes('ERR_INVALID_URL') ||
+          msg.includes('ERR_UNSAFE_REDIRECT')
+        ) {
+          throw new FetchServiceError('bad_scheme', `Blocked browser navigation: ${msg}`, 400);
+        }
+
+        throw new FetchServiceError('render_failed', `Browser render failed: ${msg}`, 502);
+      }
+
+      if (mainFrameBlockedProxyBody) {
+        const blockedInfo = mainFrameBlockedProxyBody as { error?: string; message?: string };
+        const code = blockedInfo.error === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
+        throw new FetchServiceError(
+          code,
+          blockedInfo.message ?? 'Blocked by filtering proxy',
+          400,
+        );
+      }
+
+      // Check if proxy blocked the final navigation URL directly
+      const postGotoBlocked = this.recentBlockedEvents.slice(blockedBaseline);
+      const finalNavUrl = page.url();
+      const matchingNavBlock = postGotoBlocked.find((ev) => ev.url === finalNavUrl);
+      if (matchingNavBlock) {
+        const code = matchingNavBlock.code === 'bad_scheme' ? 'bad_scheme' : 'blocked_address';
+        throw new FetchServiceError(code, matchingNavBlock.message, 400);
+      }
+
+      if (sizeExceeded) {
+        throw new FetchServiceError(
+          'too_large',
+          `Rendered response exceeded wire limit of ${maxWireBytes} bytes`,
+          413,
+        );
+      }
+
+      if (request.waitSelector) {
+        const elapsed = performance.now() - totalStart;
+        const remaining = Math.max(500, timeoutMs - Math.round(elapsed));
+        try {
+          await page.waitForSelector(request.waitSelector, { timeout: remaining });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.toLowerCase().includes('timeout')) {
+            this.needsRecycle = true;
+            throw new FetchServiceError(
+              'timeout',
+              `Timed out waiting for selector "${request.waitSelector}"`,
+              504,
+            );
+          }
+          throw new FetchServiceError('render_failed', msg, 502);
+        }
+      }
+
+      const status = mainResponse?.status() ?? 200;
+      const responseHeaders = mainResponse?.headers() ?? {};
+      const html = await page.content();
+      const htmlBytes = Buffer.byteLength(html, 'utf8');
+
+      if (Math.max(totalObservedBytes, htmlBytes) > maxWireBytes) {
+        throw new FetchServiceError(
+          'too_large',
+          `Rendered HTML exceeded limit of ${maxWireBytes} bytes`,
+          413,
+        );
+      }
+
+      if (isBotChallengeResponse(status, responseHeaders, html)) {
+        throw new FetchServiceError(
+          'blocked_by_site',
+          `Target returned status ${status} or bot challenge`,
+          422,
+        );
+      }
+
+      const includeSet = new Set<IncludeField>(request.include ?? ['text']);
+      includeSet.add('text');
+
+      const extracted = extractContent(html, 'text/html', includeSet);
+      const totalMs = Math.round(performance.now() - totalStart);
+
+      return {
+        id: `ftc_${crypto.randomBytes(12).toString('hex')}`,
+        requested_url: request.url,
+        final_url: page.url(),
+        redirects,
+        status,
+        mode_used: 'render',
+        content_type: 'text/html',
+        bytes: Math.max(totalObservedBytes, htmlBytes),
+        truncated: extracted.truncated,
+        fetched_at: new Date().toISOString(),
+        timing_ms: {
+          dns: initialVetted.dnsMs,
+          total: totalMs,
+        },
+        title: extracted.title,
+        text: extracted.text,
+        html: extracted.html,
+        ...(extracted.links !== undefined ? { links: extracted.links } : {}),
+        ...(extracted.meta !== undefined ? { meta: extracted.meta } : {}),
+        content_hash: sha256Prefixed(html),
+        text_hash: sha256Prefixed(extracted.text),
+      };
+    } finally {
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      this.releaseSlot();
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const browser = this.browser;
+    this.browser = null;
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+    const proxy = this.proxy;
+    this.proxy = null;
+    if (proxy) {
+      await proxy.close().catch(() => {});
+    }
+  }
+}

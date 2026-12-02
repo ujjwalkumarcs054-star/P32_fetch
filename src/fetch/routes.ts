@@ -3,16 +3,15 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import type { AppConfig } from '../config.js';
 import { makeAuthHook, type FetchMode, type TokenStore } from '../shared/auth.js';
-import {
-  FetchServiceError,
-  safeFetchStatic,
-  type IncludeField,
-  type SafeFetchTestHooks,
-} from './safe-fetch.js';
+import type { BrowserPool, RenderResult, WaitUntilOption } from './browser-pool.js';
+import { FetchServiceError, isEmptyJsShell, type IncludeField } from './extract.js';
+import { safeFetchStatic, type SafeFetchResult, type SafeFetchTestHooks } from './safe-fetch.js';
 
 interface FetchBody {
   url?: unknown;
   mode?: unknown;
+  wait_until?: unknown;
+  wait_selector?: unknown;
   include?: unknown;
   max_bytes?: unknown;
   timeout_ms?: unknown;
@@ -24,9 +23,12 @@ export interface FetchRouteDeps {
   config: AppConfig;
   pool: Pool | null;
   tokenStore: TokenStore;
+  browserPool: BrowserPool;
   testHooks?: SafeFetchTestHooks;
 }
 
+const VALID_MODES = new Set<FetchMode>(['static', 'render', 'auto']);
+const VALID_WAIT_UNTIL = new Set<WaitUntilOption>(['domcontentloaded', 'load', 'networkidle']);
 const VALID_INCLUDES = new Set<IncludeField>(['text', 'html', 'links', 'meta']);
 
 async function logFetchAttempt(
@@ -94,13 +96,14 @@ export async function registerFetchRoutes(
         });
       }
 
-      const mode = (body.mode ?? 'static') as FetchMode;
-      if (mode !== 'static') {
+      const modeRaw = body.mode ?? 'static';
+      if (typeof modeRaw !== 'string' || !VALID_MODES.has(modeRaw as FetchMode)) {
         return reply.code(400).send({
           error: 'render_failed',
-          message: 'Phase 1 supports mode "static" only; "render" and "auto" are scheduled for Phase 2',
+          message: 'Field "mode" must be one of: static, render, auto',
         });
       }
+      const mode = modeRaw as FetchMode;
 
       if (!caller.allowedModes.includes(mode)) {
         return reply.code(403).send({
@@ -109,9 +112,37 @@ export async function registerFetchRoutes(
         });
       }
 
+      let waitUntil: WaitUntilOption = 'load';
+      if (body.wait_until !== undefined) {
+        if (
+          typeof body.wait_until !== 'string' ||
+          !VALID_WAIT_UNTIL.has(body.wait_until as WaitUntilOption)
+        ) {
+          return reply.code(400).send({
+            error: 'render_failed',
+            message: 'Field "wait_until" must be one of: domcontentloaded, load, networkidle',
+          });
+        }
+        waitUntil = body.wait_until as WaitUntilOption;
+      }
+
+      let waitSelector: string | undefined;
+      if (body.wait_selector !== undefined) {
+        if (typeof body.wait_selector !== 'string' || body.wait_selector.trim() === '') {
+          return reply.code(400).send({
+            error: 'render_failed',
+            message: 'Field "wait_selector" must be a non-empty string',
+          });
+        }
+        waitSelector = body.wait_selector;
+      }
+
       let include: IncludeField[] = ['text'];
       if (body.include !== undefined) {
-        if (!Array.isArray(body.include) || body.include.some((f) => typeof f !== 'string' || !VALID_INCLUDES.has(f as IncludeField))) {
+        if (
+          !Array.isArray(body.include) ||
+          body.include.some((f) => typeof f !== 'string' || !VALID_INCLUDES.has(f as IncludeField))
+        ) {
           return reply.code(400).send({
             error: 'render_failed',
             message: 'Field "include" must be an array of: text, html, links, meta',
@@ -122,7 +153,11 @@ export async function registerFetchRoutes(
 
       let requestedMaxBytes = Math.min(deps.config.defaultMaxBytes, caller.maxBytes);
       if (body.max_bytes !== undefined) {
-        if (typeof body.max_bytes !== 'number' || !Number.isInteger(body.max_bytes) || body.max_bytes <= 0) {
+        if (
+          typeof body.max_bytes !== 'number' ||
+          !Number.isInteger(body.max_bytes) ||
+          body.max_bytes <= 0
+        ) {
           return reply.code(400).send({
             error: 'too_large',
             message: 'Field "max_bytes" must be a positive integer',
@@ -131,9 +166,16 @@ export async function registerFetchRoutes(
         requestedMaxBytes = Math.min(body.max_bytes, caller.maxBytes, deps.config.defaultMaxBytes);
       }
 
-      let timeoutMs = deps.config.defaultTimeoutMs;
+      let timeoutMs =
+        mode === 'render'
+          ? deps.config.renderDefaultTimeoutMs
+          : deps.config.defaultTimeoutMs;
       if (body.timeout_ms !== undefined) {
-        if (typeof body.timeout_ms !== 'number' || !Number.isInteger(body.timeout_ms) || body.timeout_ms <= 0) {
+        if (
+          typeof body.timeout_ms !== 'number' ||
+          !Number.isInteger(body.timeout_ms) ||
+          body.timeout_ms <= 0
+        ) {
           return reply.code(400).send({
             error: 'timeout',
             message: 'Field "timeout_ms" must be a positive integer',
@@ -144,17 +186,71 @@ export async function registerFetchRoutes(
 
       const startTime = performance.now();
       try {
-        const result = await safeFetchStatic(
-          {
+        let result: SafeFetchResult | RenderResult;
+
+        if (mode === 'static') {
+          result = await safeFetchStatic(
+            {
+              url: body.url,
+              include,
+              maxBytes: requestedMaxBytes,
+              timeoutMs,
+              userAgent: deps.config.userAgent,
+              maxDecompressedBytes: deps.config.maxDecompressedBytes,
+            },
+            deps.testHooks,
+          );
+        } else if (mode === 'render') {
+          result = await deps.browserPool.render({
             url: body.url,
+            waitUntil,
+            ...(waitSelector !== undefined ? { waitSelector } : {}),
             include,
             maxBytes: requestedMaxBytes,
             timeoutMs,
             userAgent: deps.config.userAgent,
-            maxDecompressedBytes: deps.config.maxDecompressedBytes,
-          },
-          deps.testHooks,
-        );
+          });
+        } else {
+          // auto = static first, render if body is an empty JS shell
+          const staticRes = await safeFetchStatic(
+            {
+              url: body.url,
+              include,
+              maxBytes: requestedMaxBytes,
+              timeoutMs: Math.min(timeoutMs, deps.config.defaultTimeoutMs),
+              userAgent: deps.config.userAgent,
+              maxDecompressedBytes: deps.config.maxDecompressedBytes,
+            },
+            deps.testHooks,
+          );
+
+          const isHtml =
+            staticRes.content_type.includes('text/html') ||
+            staticRes.content_type.includes('application/xhtml+xml');
+
+          if (
+            isHtml &&
+            staticRes.status >= 200 &&
+            staticRes.status < 400 &&
+            isEmptyJsShell(staticRes.internal.body, staticRes.text)
+          ) {
+            const renderTimeoutMs =
+              body.timeout_ms !== undefined
+                ? timeoutMs
+                : deps.config.renderDefaultTimeoutMs;
+            result = await deps.browserPool.render({
+              url: body.url,
+              waitUntil,
+              ...(waitSelector !== undefined ? { waitSelector } : {}),
+              include,
+              maxBytes: requestedMaxBytes,
+              timeoutMs: renderTimeoutMs,
+              userAgent: deps.config.userAgent,
+            });
+          } else {
+            result = staticRes;
+          }
+        }
 
         await logFetchAttempt(deps.pool, {
           id: result.id,
@@ -202,6 +298,10 @@ export async function registerFetchRoutes(
         const errorCode = err instanceof FetchServiceError ? err.code : 'render_failed';
         const httpStatus = err instanceof FetchServiceError ? err.httpStatus : 500;
         const message = err instanceof Error ? err.message : 'Unexpected fetch error';
+
+        if (err instanceof FetchServiceError && err.retryAfterSeconds !== undefined) {
+          void reply.header('Retry-After', String(err.retryAfterSeconds));
+        }
 
         await logFetchAttempt(deps.pool, {
           id: `ftc_${crypto.randomBytes(12).toString('hex')}`,

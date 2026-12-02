@@ -1,6 +1,8 @@
-FROM node:22-slim AS builder
+# Pinned to exact Playwright version matching package.json ("playwright": "1.65.2").
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS builder
 
 WORKDIR /app
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
 COPY package.json package-lock.json* ./
 RUN npm ci
@@ -10,19 +12,20 @@ COPY src ./src
 COPY scripts ./scripts
 RUN npm run build
 
-FROM node:22-slim
+FROM mcr.microsoft.com/playwright:v1.65.2-noble
 
 WORKDIR /app
 ENV NODE_ENV=production
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY --from=builder --chown=node:node /app/dist ./dist
-COPY --chown=node:node migrations ./migrations
-RUN chown -R node:node /app
+COPY --from=builder --chown=pwuser:pwuser /app/dist ./dist
+COPY --chown=pwuser:pwuser migrations ./migrations
+RUN chown -R pwuser:pwuser /app
 
-USER node
+USER pwuser
 EXPOSE 3000
 
 CMD ["node", "dist/src/server.js"]

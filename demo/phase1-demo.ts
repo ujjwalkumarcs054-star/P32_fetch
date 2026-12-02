@@ -110,9 +110,14 @@ async function main(): Promise<void> {
     botInfoUrl: 'https://example.com/bot',
     userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
     defaultTimeoutMs: 5000,
+    renderDefaultTimeoutMs: 20000,
     maxTimeoutMs: 30000,
     defaultMaxBytes: 5 * 1024 * 1024,
     maxDecompressedBytes: 20 * 1024 * 1024,
+    browserMaxConcurrent: 2,
+    browserMaxQueue: 10,
+    browserRecyclePages: 200,
+    browserRecycleMinutes: 30,
   };
 
   const app = await buildServer({
