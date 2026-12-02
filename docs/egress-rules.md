@@ -70,4 +70,4 @@ done
 
 - Always run the owner-privileged `migrate` step **before** starting or rolling `app` (`docker compose --profile migrate run --rm migrate`), never passing `MIGRATION_DATABASE_URL` to `app`.
 - **Production uses `docker-compose.yml` only — NEVER pass `-f docker-compose.dev.yml` in production.** (`docker-compose.dev.yml` binds Postgres to host loopback `127.0.0.1:15432` strictly for local host testing/demos; production `docker-compose.yml` publishes zero database ports.)
-- `app` connects strictly as unprivileged runtime roles (`fetch_app` / `signals_ro`) and refuses to boot if the expected latest schema migration in `"fetch".schema_migrations` (`006_signals_precision_metadata.sql`) has not been applied.
+- `app` connects strictly as unprivileged runtime roles (`fetch_app` / `signals_ro`) and refuses to boot if the expected latest schema migration in `"fetch".schema_migrations` (`007_reclassify_vehicles.sql`) has not been applied.

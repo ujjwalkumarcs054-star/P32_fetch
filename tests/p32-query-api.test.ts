@@ -1,9 +1,13 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { MockAgent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AppConfig } from '../src/config.js';
 import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
+import { storeParsedFormD } from '../src/p32/dedupe.js';
 import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
+import { parseFormDXml } from '../src/p32/parser.js';
 import { escapeCsvCell, escapeIlikePattern, MAX_CSV_ROWS } from '../src/p32/routes.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
@@ -584,5 +588,97 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
     } finally {
       await mockAgent.close();
     }
+  });
+
+  it('flags synthetic 3C.7 REIT filing as looks_like_vehicle, hides by default in JSON & CSV, shows with include_vehicles=true, and idempotently backfills via 007 SQL', async () => {
+    const syntheticReitXml = `<?xml version="1.0"?>
+<edgarSubmission>
+  <submissionType>D</submissionType>
+  <primaryIssuer>
+    <cik>0006667778</cik>
+    <entityName>Northpine Bricks Corp</entityName>
+    <issuerAddress><city>Seattle</city><stateOrCountry>WA</stateOrCountry></issuerAddress>
+    <entityType>Corporation</entityType>
+  </primaryIssuer>
+  <offeringData>
+    <industryGroup><industryGroupType>REITS and Finance</industryGroupType></industryGroup>
+    <federalExemptionsExclusions>
+      <item>06b</item>
+      <item>3C.7</item>
+    </federalExemptionsExclusions>
+    <typeOfFiling><newOrAmendment><isAmendment>false</isAmendment></newOrAmendment></typeOfFiling>
+    <offeringSalesAmounts><totalOfferingAmount>750000</totalOfferingAmount><totalAmountSold>250000</totalAmountSold></offeringSalesAmounts>
+    <signatureBlock>
+      <authorizedRepresentative>false</authorizedRepresentative>
+    </signatureBlock>
+  </offeringData>
+</edgarSubmission>`;
+
+    const parsed = parseFormDXml(syntheticReitXml);
+    expect(parsed.unknownElements).toEqual([]);
+    expect(parsed.isFund).toBe(false);
+    expect(parsed.looksLikeVehicle).toBe(true);
+
+    await storeParsedFormD(db.signalsPool, {
+      accessionNo: '0006667778-26-000001',
+      filedDate: '2026-10-20',
+      rawXml: syntheticReitXml,
+      sourceUrl: 'https://www.sec.gov/Archives/edgar/data/6667778/000666777826000001/primary_doc.xml',
+      parsed,
+    });
+
+    // Hidden by default in JSON & CSV
+    const defaultJson = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?q=Northpine',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(defaultJson.statusCode).toBe(200);
+    expect(defaultJson.json().events).toHaveLength(0);
+
+    const defaultCsv = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?q=Northpine',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    expect(defaultCsv.statusCode).toBe(200);
+    expect(defaultCsv.body).not.toContain('Northpine Bricks Corp');
+
+    // Shown with include_vehicles=true in both JSON and CSV
+    const withVehiclesJson = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?q=Northpine&include_vehicles=true',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(withVehiclesJson.statusCode).toBe(200);
+    expect(withVehiclesJson.json().events).toHaveLength(1);
+    expect(withVehiclesJson.json().events[0]).toMatchObject({
+      accession_no: '0006667778-26-000001',
+      is_fund: false,
+      looks_like_vehicle: true,
+    });
+
+    const withVehiclesCsv = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?q=Northpine&include_vehicles=true',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    expect(withVehiclesCsv.statusCode).toBe(200);
+    expect(withVehiclesCsv.body).toContain('Northpine Bricks Corp');
+
+    // Verify 007 migration idempotently re-classifies an older unclassified 3C.7/REIT row
+    await db.signalsPool.query(
+      `UPDATE "signals".funding_events SET looks_like_vehicle = false WHERE accession_no = '0006667778-26-000001'`,
+    );
+    const migSql = await fs.readFile(
+      path.resolve(process.cwd(), 'migrations/007_reclassify_vehicles.sql'),
+      'utf8',
+    );
+    await db.signalsPool.query(migSql);
+    await db.signalsPool.query(migSql);
+    const checkRow = await db.signalsPool.query<{ looks_like_vehicle: boolean; is_fund: boolean }>(
+      `SELECT looks_like_vehicle, is_fund FROM "signals".funding_events WHERE accession_no = '0006667778-26-000001'`,
+    );
+    expect(checkRow.rows[0]).toEqual({ looks_like_vehicle: true, is_fund: false });
   });
 });

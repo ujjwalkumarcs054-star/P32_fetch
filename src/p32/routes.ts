@@ -272,6 +272,7 @@ export async function registerP32Routes(
         const minAmount = parseAmountParam(qObj['min_amount'], 'min_amount');
         const maxAmount = parseAmountParam(qObj['max_amount'], 'max_amount');
         const excludeFunds = parseBoolParam(qObj['exclude_funds'], 'exclude_funds', true);
+        const includeVehicles = parseBoolParam(qObj['include_vehicles'], 'include_vehicles', false);
         const hasDomain = parseBoolParam(qObj['has_domain'], 'has_domain', undefined);
 
         const industryRaw = qObj['industry'];
@@ -326,6 +327,9 @@ export async function registerP32Routes(
 
         if (excludeFunds) {
           conditions.push('NOT is_fund');
+        }
+        if (!includeVehicles) {
+          conditions.push('NOT looks_like_vehicle');
         }
         if (since) {
           params.push(since);

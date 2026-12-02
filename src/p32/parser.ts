@@ -89,10 +89,14 @@ const KNOWN_OFFERING_KEYS = new Set([
   'investors',
   'salesCommissionsFindersFees',
   'useOfProceeds',
+  'signatureBlock',
 ]);
 
 const VEHICLE_KEYWORDS_RE =
   /\b(fund|funds|lp|l\.p\.|llp|partners|partnership|capital|trust|holdings|ventures|venture|series|real\s+estate|properties|property|realty|investment|investments|investors|equity|feeder|spv|offshore|associates|management)\b/i;
+
+const VEHICLE_EXEMPTIONS = new Set(['3c', '3c.1', '3c.7']);
+const REIT_INDUSTRY_RE = /\breits?\b/i;
 
 const DTD_OR_ENTITY_RE = /<!\s*(DOCTYPE|ENTITY)\b/i;
 
@@ -156,8 +160,24 @@ export function normalizeCompanyName(name: string): string {
     .trim();
 }
 
-export function looksLikeInvestmentVehicle(companyName: string): boolean {
-  return VEHICLE_KEYWORDS_RE.test(companyName);
+export function looksLikeInvestmentVehicle(
+  companyName: string,
+  opts?: { exemptions?: readonly string[]; industryGroup?: string | null },
+): boolean {
+  if (VEHICLE_KEYWORDS_RE.test(companyName)) {
+    return true;
+  }
+  if (opts?.industryGroup && REIT_INDUSTRY_RE.test(opts.industryGroup)) {
+    return true;
+  }
+  if (opts?.exemptions) {
+    for (const ex of opts.exemptions) {
+      if (VEHICLE_EXEMPTIONS.has(ex.trim().toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function normalizeDate(raw: string | null): string | null {
@@ -350,7 +370,7 @@ export function parseFormDXml(
     hqStateOrCountry: asString(issuerAddr?.['stateOrCountry']),
     industryGroup,
     isFund,
-    looksLikeVehicle: looksLikeInvestmentVehicle(companyName),
+    looksLikeVehicle: looksLikeInvestmentVehicle(companyName, { exemptions, industryGroup }),
     revenueRange,
     exemptions,
     dateFirstSale,

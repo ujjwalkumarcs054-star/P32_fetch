@@ -80,7 +80,7 @@ const SYNTHETIC_FORM_D_XML = `<?xml version="1.0"?>
     </issuerSize>
     <federalExemptionsExclusions>
       <item>06b</item>
-      <item>3C.1</item>
+      <item>06c</item>
     </federalExemptionsExclusions>
     <typeOfFiling>
       <newOrAmendment>
@@ -419,7 +419,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     expect(parsedD.industryGroup).toBe('Other Technology');
     expect(parsedD.isFund).toBe(false);
     expect(parsedD.looksLikeVehicle).toBe(false);
-    expect(parsedD.exemptions).toEqual(['06b', '3C.1']);
+    expect(parsedD.exemptions).toEqual(['06b', '06c']);
     expect(parsedD.dateFirstSale).toBe('2026-10-28');
     expect(parsedD.offeringAmount).toBe(5_000_000);
     expect(parsedD.offeringIndefinite).toBe(false);
@@ -448,6 +448,93 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     expect(parsedDA.previousAccessionNo).toBe('0002000123-25-000011');
     expect(parsedDA.unknownElements).toContain('unexpectedNewTopTag');
     expect(parsedDA.unknownElements).toContain('offeringData.unexpectedOfferingField');
+  });
+
+  it('accepts signatureBlock inside offeringData without unknownElements and classifies 3C/3C.1/3C.7 & REIT filings as vehicles while keeping declared isFund', () => {
+    const syntheticOfferingSigReitXml = `<?xml version="1.0"?>
+<edgarSubmission>
+  <schemaVersion>X0708</schemaVersion>
+  <submissionType>D</submissionType>
+  <testOrLive>LIVE</testOrLive>
+  <primaryIssuer>
+    <cik>0003334445</cik>
+    <entityName>Boreal Crest Storage Trust LLC</entityName>
+    <issuerAddress>
+      <city>Denver</city>
+      <stateOrCountry>CO</stateOrCountry>
+    </issuerAddress>
+    <entityType>Limited Liability Company</entityType>
+    <yearOfInc>
+      <value>2025</value>
+    </yearOfInc>
+  </primaryIssuer>
+  <offeringData>
+    <industryGroup>
+      <industryGroupType>REITS and Finance</industryGroupType>
+    </industryGroup>
+    <issuerSize>
+      <revenueRange>Decline to Disclose</revenueRange>
+    </issuerSize>
+    <federalExemptionsExclusions>
+      <item>06b</item>
+      <item>3C.7</item>
+    </federalExemptionsExclusions>
+    <typeOfFiling>
+      <newOrAmendment>
+        <isAmendment>false</isAmendment>
+      </newOrAmendment>
+      <dateOfFirstSale>
+        <value>2026-11-15</value>
+      </dateOfFirstSale>
+    </typeOfFiling>
+    <offeringSalesAmounts>
+      <totalOfferingAmount>1000000</totalOfferingAmount>
+      <totalAmountSold>250000</totalAmountSold>
+    </offeringSalesAmounts>
+    <investors>
+      <totalNumberAlreadyInvested>2</totalNumberAlreadyInvested>
+    </investors>
+    <signatureBlock>
+      <authorizedRepresentative>false</authorizedRepresentative>
+      <signature>
+        <issuerName>Boreal Crest Storage Trust LLC</issuerName>
+        <signatureName>/s/Jordan SyntheticSigner</signatureName>
+        <nameOfSigner>Jordan SyntheticSigner</nameOfSigner>
+        <signatureTitle>Managing Member</signatureTitle>
+        <signatureDate>2026-11-20</signatureDate>
+      </signature>
+    </signatureBlock>
+  </offeringData>
+</edgarSubmission>`;
+
+    const reitParsed = parseFormDXml(syntheticOfferingSigReitXml);
+    expect(reitParsed.unknownElements).toEqual([]);
+    expect(reitParsed.isFund).toBe(false);
+    expect(reitParsed.looksLikeVehicle).toBe(true);
+    expect(reitParsed.exemptions).toEqual(['06b', '3C.7']);
+    expect(reitParsed.industryGroup).toBe('REITS and Finance');
+
+    // Pure exemption-triggered cases (operating-looking name + neutral industry, 3C or 3C.1)
+    for (const ex of ['3C', '3C.1', '3C.7']) {
+      const exXml = syntheticOfferingSigReitXml
+        .replace('Boreal Crest Storage Trust LLC', 'Copper Peak Computing Inc.')
+        .replace('REITS and Finance', 'Other Technology')
+        .replace('<item>3C.7</item>', `<item>${ex}</item>`);
+      const p = parseFormDXml(exXml);
+      expect(p.unknownElements).toEqual([]);
+      expect(p.isFund).toBe(false);
+      expect(p.looksLikeVehicle).toBe(true);
+    }
+
+    // REIT industry-group alone triggers looksLikeVehicle even without 3C exemption or keywords
+    const reitOnlyXml = syntheticOfferingSigReitXml
+      .replace('Boreal Crest Storage Trust LLC', 'Copper Peak Properties Inc.')
+      .replace('      <item>3C.7</item>\n', '');
+    // Replace Properties keyword cleanly with neutral word
+    const reitNeutralNameXml = reitOnlyXml.replace('Copper Peak Properties Inc.', 'Copper Peak Bricks Inc.');
+    const reitOnly = parseFormDXml(reitNeutralNameXml);
+    expect(reitOnly.isFund).toBe(false);
+    expect(reitOnly.looksLikeVehicle).toBe(true);
   });
 
   it('rejects billion-laughs DTD/entity expansion XML and oversized XML payloads', async () => {
@@ -566,7 +653,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       parseDailyFormIndexStrict('Form Type  Company Name\n----------\nD  CutOffCorpWithoutCikOrFile'),
     ).toThrowError(EdgarClientError);
 
-    expect(LATEST_SCHEMA_MIGRATION).toBe('006_signals_precision_metadata.sql');
+    expect(LATEST_SCHEMA_MIGRATION).toBe('007_reclassify_vehicles.sql');
 
     const missingTablePool = {
       async query() {
@@ -578,7 +665,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(missingTablePool)).rejects.toThrowError(
-      /006_signals_precision_metadata\.sql/,
+      /007_reclassify_vehicles\.sql/,
     );
 
     const outdatedPool = {
@@ -587,7 +674,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(outdatedPool)).rejects.toThrowError(
-      /006_signals_precision_metadata\.sql/,
+      /007_reclassify_vehicles\.sql/,
     );
 
     const upToDatePool = {

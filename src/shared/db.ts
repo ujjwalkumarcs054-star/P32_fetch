@@ -53,79 +53,20 @@ async function ensureSingleRuntimeRole(
   }
 }
 
-export async function ensureRuntimeRolesAndSchemas(
+export const MAX_CATALOG_RETRY_ATTEMPTS = 5;
+
+async function runWithConcurrentCatalogRetry(
   pool: Pool,
-  opts: RoleBootstrapOptions,
+  fn: (client: import('pg').PoolClient) => Promise<void>,
 ): Promise<void> {
-  const maxAttempts = 5;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = 1; attempt <= MAX_CATALOG_RETRY_ATTEMPTS; attempt += 1) {
     const client = await pool.connect();
     let inTx = false;
     try {
-      const meRes = await client.query<{ current_user: string }>('SELECT current_user');
-      const ownerRole = meRes.rows[0]?.current_user;
-      if (!ownerRole) {
-        throw new Error('Could not resolve current Postgres migration role');
-      }
-      const ownerIdent = escapeIdent(ownerRole);
-      const fetchIdent = escapeIdent(opts.fetchDbUser);
-      const signalsIdent = escapeIdent(opts.signalsDbUser);
-      const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
-      const dbIdent = escapeIdent(opts.postgresDb);
-
       await client.query('BEGIN');
       inTx = true;
       await client.query('SELECT pg_advisory_xact_lock(70329999)');
-
-      await ensureSingleRuntimeRole(client, opts.fetchDbUser, opts.fetchDbPassword, 'FETCH_DB_PASSWORD');
-      await ensureSingleRuntimeRole(client, opts.signalsDbUser, opts.signalsDbPassword, 'SIGNALS_DB_PASSWORD');
-      await ensureSingleRuntimeRole(client, opts.signalsRoDbUser, opts.signalsRoDbPassword, 'SIGNALS_RO_DB_PASSWORD');
-
-      // Ensure schemas exist and are owned by the migration owner role (not runtime roles).
-      await client.query(`CREATE SCHEMA IF NOT EXISTS "fetch" AUTHORIZATION ${ownerIdent}`);
-      await client.query(`CREATE SCHEMA IF NOT EXISTS "signals" AUTHORIZATION ${ownerIdent}`);
-      await client.query(`ALTER SCHEMA "fetch" OWNER TO ${ownerIdent}`);
-      await client.query(`ALTER SCHEMA "signals" OWNER TO ${ownerIdent}`);
-
-      // Transfer ownership of any pre-existing tables/sequences in fetch/signals (e.g. upgraded volume).
-      const tablesRes = await client.query<{ schemaname: string; tablename: string }>(
-        `SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('fetch', 'signals') AND tableowner <> $1`,
-        [ownerRole],
-      );
-      for (const row of tablesRes.rows) {
-        await client.query(
-          `ALTER TABLE ${escapeIdent(row.schemaname)}.${escapeIdent(row.tablename)} OWNER TO ${ownerIdent}`,
-        );
-      }
-
-      const seqsRes = await client.query<{ sequence_schema: string; sequence_name: string }>(
-        `SELECT n.nspname AS sequence_schema, c.relname AS sequence_name
-         FROM pg_class c
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         JOIN pg_roles r ON r.oid = c.relowner
-         WHERE c.relkind = 'S' AND n.nspname IN ('fetch', 'signals') AND r.rolname <> $1`,
-        [ownerRole],
-      );
-      for (const row of seqsRes.rows) {
-        await client.query(
-          `ALTER SEQUENCE ${escapeIdent(row.sequence_schema)}.${escapeIdent(row.sequence_name)} OWNER TO ${ownerIdent}`,
-        );
-      }
-
-      // Revoke schema/DB creation rights from runtime roles and PUBLIC.
-      await client.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
-      await client.query(
-        `REVOKE CREATE ON DATABASE ${dbIdent} FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
-      );
-      await client.query(
-        `REVOKE CREATE ON SCHEMA "fetch" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
-      );
-      await client.query(
-        `REVOKE CREATE ON SCHEMA "signals" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
-      );
-      await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
-      await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
-
+      await fn(client);
       await client.query('COMMIT');
       inTx = false;
       return;
@@ -137,7 +78,7 @@ export async function ensureRuntimeRolesAndSchemas(
       const msg = err instanceof Error ? err.message : String(err);
       const isConcurrentCatalogUpdate =
         pgCode === 'XX000' || pgCode === '23505' || /tuple concurrently updated/i.test(msg);
-      if (isConcurrentCatalogUpdate && attempt < maxAttempts) {
+      if (isConcurrentCatalogUpdate && attempt < MAX_CATALOG_RETRY_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 25 * attempt));
         continue;
       }
@@ -148,19 +89,87 @@ export async function ensureRuntimeRolesAndSchemas(
   }
 }
 
+export async function ensureRuntimeRolesAndSchemas(
+  pool: Pool,
+  opts: RoleBootstrapOptions,
+): Promise<void> {
+  await runWithConcurrentCatalogRetry(pool, async (client) => {
+    const meRes = await client.query<{ current_user: string }>('SELECT current_user');
+    const ownerRole = meRes.rows[0]?.current_user;
+    if (!ownerRole) {
+      throw new Error('Could not resolve current Postgres migration role');
+    }
+    const ownerIdent = escapeIdent(ownerRole);
+    const fetchIdent = escapeIdent(opts.fetchDbUser);
+    const signalsIdent = escapeIdent(opts.signalsDbUser);
+    const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
+    const dbIdent = escapeIdent(opts.postgresDb);
+
+    await ensureSingleRuntimeRole(client, opts.fetchDbUser, opts.fetchDbPassword, 'FETCH_DB_PASSWORD');
+    await ensureSingleRuntimeRole(client, opts.signalsDbUser, opts.signalsDbPassword, 'SIGNALS_DB_PASSWORD');
+    await ensureSingleRuntimeRole(client, opts.signalsRoDbUser, opts.signalsRoDbPassword, 'SIGNALS_RO_DB_PASSWORD');
+
+    // Ensure schemas exist and are owned by the migration owner role (not runtime roles).
+    await client.query(`CREATE SCHEMA IF NOT EXISTS "fetch" AUTHORIZATION ${ownerIdent}`);
+    await client.query(`CREATE SCHEMA IF NOT EXISTS "signals" AUTHORIZATION ${ownerIdent}`);
+    await client.query(`ALTER SCHEMA "fetch" OWNER TO ${ownerIdent}`);
+    await client.query(`ALTER SCHEMA "signals" OWNER TO ${ownerIdent}`);
+
+    // Transfer ownership of any pre-existing tables/sequences in fetch/signals (e.g. upgraded volume).
+    const tablesRes = await client.query<{ schemaname: string; tablename: string }>(
+      `SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('fetch', 'signals') AND tableowner <> $1`,
+      [ownerRole],
+    );
+    for (const row of tablesRes.rows) {
+      await client.query(
+        `ALTER TABLE ${escapeIdent(row.schemaname)}.${escapeIdent(row.tablename)} OWNER TO ${ownerIdent}`,
+      );
+    }
+
+    const seqsRes = await client.query<{ sequence_schema: string; sequence_name: string }>(
+      `SELECT n.nspname AS sequence_schema, c.relname AS sequence_name
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_roles r ON r.oid = c.relowner
+       WHERE c.relkind = 'S' AND n.nspname IN ('fetch', 'signals') AND r.rolname <> $1`,
+      [ownerRole],
+    );
+    for (const row of seqsRes.rows) {
+      await client.query(
+        `ALTER SEQUENCE ${escapeIdent(row.sequence_schema)}.${escapeIdent(row.sequence_name)} OWNER TO ${ownerIdent}`,
+      );
+    }
+
+    // Revoke schema/DB creation rights from runtime roles and PUBLIC.
+    await client.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
+    await client.query(
+      `REVOKE CREATE ON DATABASE ${dbIdent} FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
+    );
+    await client.query(
+      `REVOKE CREATE ON SCHEMA "fetch" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
+    );
+    await client.query(
+      `REVOKE CREATE ON SCHEMA "signals" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
+    );
+    await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
+  });
+}
+
 export async function grantRuntimeSchemaPrivileges(
   pool: Pool,
   opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser' | 'signalsRoDbUser'>,
 ): Promise<void> {
-  const client = await pool.connect();
-  try {
+  await runWithConcurrentCatalogRetry(pool, async (client) => {
+    const dbRes = await client.query<{ db: string }>('SELECT current_database() AS db');
+    const currentDb = dbRes.rows[0]?.db;
+    if (!currentDb) {
+      throw new Error('Could not resolve current Postgres database name');
+    }
+    const dbIdent = escapeIdent(currentDb);
     const fetchIdent = escapeIdent(opts.fetchDbUser);
     const signalsIdent = escapeIdent(opts.signalsDbUser);
     const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
-
-    await client.query('BEGIN');
-    // Serialize cluster-global ALTER ROLE / GRANT across concurrent test DB setup.
-    await client.query('SELECT pg_advisory_xact_lock(70329999)');
 
     await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${fetchIdent}`);
     await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${fetchIdent}`);
@@ -175,7 +184,7 @@ export async function grantRuntimeSchemaPrivileges(
       `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "fetch" TO ${fetchIdent}`,
     );
     await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "fetch" TO ${fetchIdent}`);
-    await client.query(`ALTER ROLE ${fetchIdent} SET search_path = "fetch"`);
+    await client.query(`ALTER ROLE ${fetchIdent} IN DATABASE ${dbIdent} SET search_path = "fetch"`);
 
     await client.query(`GRANT USAGE ON SCHEMA "signals" TO ${signalsIdent}`);
     await client.query(
@@ -197,7 +206,7 @@ export async function grantRuntimeSchemaPrivileges(
       );
     }
 
-    await client.query(`ALTER ROLE ${signalsIdent} SET search_path = "signals"`);
+    await client.query(`ALTER ROLE ${signalsIdent} IN DATABASE ${dbIdent} SET search_path = "signals"`);
 
     // Strictly read-only privileges for signals_ro on safe public views ONLY.
     await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${signalsRoIdent}`);
@@ -214,16 +223,9 @@ export async function grantRuntimeSchemaPrivileges(
         );
       }
     }
-    await client.query(`ALTER ROLE ${signalsRoIdent} SET search_path = "signals"`);
-    await client.query(`ALTER ROLE ${signalsRoIdent} SET statement_timeout = '5s'`);
-
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
+    await client.query(`ALTER ROLE ${signalsRoIdent} IN DATABASE ${dbIdent} SET search_path = "signals"`);
+    await client.query(`ALTER ROLE ${signalsRoIdent} IN DATABASE ${dbIdent} SET statement_timeout = '5s'`);
+  });
 }
 
 export function createPool(connectionString: string): Pool {
@@ -235,7 +237,7 @@ export function createPool(connectionString: string): Pool {
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '006_signals_precision_metadata.sql';
+export const LATEST_SCHEMA_MIGRATION = '007_reclassify_vehicles.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,
