@@ -525,6 +525,12 @@ export async function registerFetchRoutes(
       const parsedLimit = request.query.limit ? Number.parseInt(request.query.limit, 10) : 30;
       const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 30;
       const items = await snapshotStore.listSnapshotsByKey(key, request.caller!.callerName, limit);
+      if (items.length === 0) {
+        return reply.code(404).send({
+          error: 'not_found',
+          message: 'No snapshots found for key',
+        });
+      }
       return reply.code(200).send({ key, snapshots: items });
     },
   );

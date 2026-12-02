@@ -1,4 +1,7 @@
+import { execFile } from 'node:child_process';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { promisify } from 'node:util';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
@@ -137,5 +140,59 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
     expect(res.body).not.toContain('super_secret_pw');
     expect(logs).not.toContain('super_secret_pw');
     expect(logs).not.toContain(fakeDbUrl);
+  });
+
+  it('never leaks DATABASE_URL or config values in stdout/stderr of scripts/ on failure', async () => {
+    const execFileAsync = promisify(execFile);
+    const fakeDbUrl = 'postgres://user:cli_super_secret_pw@127.0.0.1:1/bad_db';
+
+    const scriptCalls: Array<{ args: string[]; extraEnv?: Record<string, string>; forbidden: string[] }> = [
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/create-token.ts'), '--caller', 'test-c'],
+        forbidden: ['cli_super_secret_pw', fakeDbUrl],
+      },
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/migrate.ts')],
+        forbidden: ['cli_super_secret_pw', fakeDbUrl],
+      },
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/retention.ts')],
+        forbidden: ['cli_super_secret_pw', fakeDbUrl],
+      },
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/create-token.ts'), '--caller', 'test-c'],
+        extraEnv: { PORT: 'secret_bad_port_value' },
+        forbidden: ['secret_bad_port_value', 'cli_super_secret_pw', fakeDbUrl],
+      },
+    ];
+
+    for (const call of scriptCalls) {
+      let stdout = '';
+      let stderr = '';
+      let exitCode = 0;
+      try {
+        const res = await execFileAsync(process.execPath, call.args, {
+          env: {
+            ...process.env,
+            DATABASE_URL: fakeDbUrl,
+            ...(call.extraEnv ?? {}),
+          },
+          timeout: 10_000,
+        });
+        stdout = res.stdout;
+        stderr = res.stderr;
+      } catch (err) {
+        const execErr = err as { code?: number; stdout?: string; stderr?: string };
+        exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+        stdout = execErr.stdout ?? '';
+        stderr = execErr.stderr ?? '';
+      }
+
+      expect(exitCode).not.toBe(0);
+      const combined = `${stdout}\n${stderr}`;
+      for (const secret of call.forbidden) {
+        expect(combined).not.toContain(secret);
+      }
+    }
   });
 });

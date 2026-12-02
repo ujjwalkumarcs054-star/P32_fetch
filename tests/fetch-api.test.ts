@@ -405,37 +405,6 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
       expect(tallRes.statusCode).toBe(200);
       expect(tallRes.json().screenshot.height).toBe(8000);
 
-      // Caller isolation: other-caller must NOT access change-monitor's snapshots, screenshots, or diff
-      const otherGetSnap = await app.inject({
-        method: 'GET',
-        url: `/v1/snapshots/${s1.snapshot_id}`,
-        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
-      });
-      expect(otherGetSnap.statusCode).toBe(404);
-
-      const otherListSnap = await app.inject({
-        method: 'GET',
-        url: '/v1/snapshots?key=monitor:test',
-        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
-      });
-      expect(otherListSnap.statusCode).toBe(200);
-      expect(otherListSnap.json().snapshots).toEqual([]);
-
-      const otherGetShot = await app.inject({
-        method: 'GET',
-        url: s1.screenshot.url,
-        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
-      });
-      expect(otherGetShot.statusCode).toBe(404);
-
-      const otherDiff = await app.inject({
-        method: 'POST',
-        url: '/v1/diff',
-        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
-        payload: { a: s1.snapshot_id, b: s2.snapshot_id },
-      });
-      expect(otherDiff.statusCode).toBe(404);
-
       // Traversal and malformed screenshot/snapshot IDs rejected
       for (const badPath of [
         '/v1/screenshots/%2e%2e%2f%2e%2e%2fetc%2fpasswd.webp',
@@ -476,6 +445,107 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
       expect(autoRenderRes.statusCode).toBe(200);
       expect(autoRenderRes.json().mode_used).toBe('render');
       expect(autoRenderRes.json().text).toContain('Rendered SPA Tier $79');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('enforces caller isolation across snapshots, snapshot lists, screenshots, and diffs', async () => {
+    const app = await buildTestServer();
+
+    try {
+      // Caller A creates a snapshot under shared:key
+      const resA = await app.inject({
+        method: 'POST',
+        url: '/v1/fetch',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+        payload: {
+          url: 'http://fixture.example/pricing',
+          mode: 'static',
+          snapshot_key: 'shared:key',
+        },
+      });
+      expect(resA.statusCode).toBe(200);
+      const snapA = resA.json().snapshot_id as string;
+
+      // Caller B creates snapshots under shared:key and b-only:key plus a screenshot
+      const resB1 = await app.inject({
+        method: 'POST',
+        url: '/v1/fetch',
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+        payload: {
+          url: 'http://fixture.example/changing',
+          mode: 'render',
+          screenshot: 'viewport',
+          snapshot_key: 'b-only:key',
+        },
+      });
+      expect(resB1.statusCode).toBe(200);
+      const snapB1 = resB1.json().snapshot_id as string;
+      const shotB1Url = resB1.json().screenshot.url as string;
+
+      const resB2 = await app.inject({
+        method: 'POST',
+        url: '/v1/fetch',
+        headers: { authorization: `Bearer ${rawTokenOtherCaller}` },
+        payload: {
+          url: 'http://fixture.example/pricing',
+          mode: 'static',
+          snapshot_key: 'shared:key',
+        },
+      });
+      expect(resB2.statusCode).toBe(200);
+      const snapB2 = resB2.json().snapshot_id as string;
+
+      // Caller A cannot read Caller B's snapshot id (404)
+      const getB = await app.inject({
+        method: 'GET',
+        url: `/v1/snapshots/${snapB1}`,
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(getB.statusCode).toBe(404);
+
+      // Caller A cannot read Caller B's screenshot id (404)
+      const getShotB = await app.inject({
+        method: 'GET',
+        url: shotB1Url,
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(getShotB.statusCode).toBe(404);
+
+      // Caller A querying Caller B's snapshot key gets 404
+      const listBOnly = await app.inject({
+        method: 'GET',
+        url: '/v1/snapshots?key=b-only:key&limit=30',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(listBOnly.statusCode).toBe(404);
+
+      // Caller A querying shared:key sees only Caller A's snapshot, never Caller B's
+      const listSharedA = await app.inject({
+        method: 'GET',
+        url: '/v1/snapshots?key=shared:key&limit=30',
+        headers: { authorization: `Bearer ${rawTokenAllModes}` },
+      });
+      expect(listSharedA.statusCode).toBe(200);
+      const idsForA = (listSharedA.json().snapshots as Array<{ id: string }>).map((s) => s.id);
+      expect(idsForA).toEqual([snapA]);
+      expect(idsForA).not.toContain(snapB2);
+
+      // Caller A cannot diff using Caller B's snapshot id (in a, b, or latest:b-only:key) -> 404
+      for (const payload of [
+        { a: snapB1, b: snapA },
+        { a: snapA, b: snapB1 },
+        { a: snapA, b: 'latest:b-only:key' },
+      ]) {
+        const diffRes = await app.inject({
+          method: 'POST',
+          url: '/v1/diff',
+          headers: { authorization: `Bearer ${rawTokenAllModes}` },
+          payload,
+        });
+        expect(diffRes.statusCode).toBe(404);
+      }
     } finally {
       await app.close();
     }
