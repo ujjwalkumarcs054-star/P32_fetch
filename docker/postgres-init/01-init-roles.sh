@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+  DO \$\$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${FETCH_DB_USER}') THEN
+      CREATE ROLE "${FETCH_DB_USER}" LOGIN PASSWORD '${FETCH_DB_PASSWORD}';
+    END IF;
+  END
+  \$\$;
+
+  REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  CREATE SCHEMA IF NOT EXISTS "fetch" AUTHORIZATION "${FETCH_DB_USER}";
+  ALTER ROLE "${FETCH_DB_USER}" SET search_path = "fetch";
+EOSQL

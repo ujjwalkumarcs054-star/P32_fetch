@@ -1,0 +1,28 @@
+{
+  "name": "fetch-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/server.js",
+    "dev": "tsx src/server.ts",
+    "migrate": "tsx scripts/migrate.ts",
+    "create-token": "tsx scripts/create-token.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "fastify": "^5.2.1",
+    "pg": "^8.13.3",
+    "undici": "^7.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

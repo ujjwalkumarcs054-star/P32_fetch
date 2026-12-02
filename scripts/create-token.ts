@@ -1,0 +1,100 @@
+import { parseArgs } from 'node:util';
+import { loadConfig } from '../src/config.js';
+import { createPool } from '../src/shared/db.js';
+import { generateRawToken, hashToken, type FetchMode } from '../src/shared/auth.js';
+
+const CALLER_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const VALID_MODES = new Set<FetchMode>(['static', 'render', 'auto']);
+
+function parsePositiveInt(value: string, flag: string): number {
+  const n = Number.parseInt(value, 10);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`${flag} must be a positive integer`);
+  }
+  return n;
+}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      caller: { type: 'string' },
+      rpm: { type: 'string', default: '60' },
+      'render-budget': { type: 'string', default: '100' },
+      modes: { type: 'string', default: 'static' },
+      'max-bytes': { type: 'string', default: '5242880' },
+      rotate: { type: 'boolean', default: false },
+    },
+  });
+
+  const callerName = values.caller?.trim();
+  if (!callerName || !CALLER_RE.test(callerName)) {
+    throw new Error('Missing or invalid --caller (expected lowercase alphanumeric, _, -)');
+  }
+
+  const rpm = parsePositiveInt(values.rpm, '--rpm');
+  const renderBudget = parsePositiveInt(values['render-budget'], '--render-budget');
+  const maxBytes = parsePositiveInt(values['max-bytes'], '--max-bytes');
+  const modes = values.modes
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  if (modes.length === 0 || modes.some((m) => !VALID_MODES.has(m as FetchMode))) {
+    throw new Error('--modes must be a comma-separated subset of static,render,auto');
+  }
+
+  const config = loadConfig();
+  const pool = createPool(config.databaseUrl);
+
+  const rawToken = generateRawToken();
+  const tokenHash = hashToken(rawToken);
+
+  try {
+    if (values.rotate) {
+      await pool.query(
+        `INSERT INTO "fetch".api_tokens
+           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL)
+         ON CONFLICT (caller_name) DO UPDATE SET
+           token_hash = EXCLUDED.token_hash,
+           requests_per_minute = EXCLUDED.requests_per_minute,
+           render_budget_per_day = EXCLUDED.render_budget_per_day,
+           allowed_modes = EXCLUDED.allowed_modes,
+           max_bytes = EXCLUDED.max_bytes,
+           revoked_at = NULL`,
+        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes],
+      );
+    } else {
+      const result = await pool.query(
+        `INSERT INTO "fetch".api_tokens
+           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (caller_name) DO NOTHING
+         RETURNING id`,
+        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes],
+      );
+      if (result.rowCount === 0) {
+        throw new Error(
+          `Caller "${callerName}" already exists. Re-run with --rotate to issue a new token.`,
+        );
+      }
+    }
+
+    // Print plaintext token once to stdout; never log or persist plaintext.
+    process.stdout.write(
+      [
+        `Created token for caller "${callerName}" (modes=${modes.join(',')}, rpm=${rpm}, max_bytes=${maxBytes}).`,
+        'Save this token now — it is stored hashed and will NOT be shown again:',
+        rawToken,
+        '',
+      ].join('\n'),
+    );
+  } finally {
+    await pool.end();
+  }
+}
+
+main().catch((err) => {
+  console.error('Failed to create token:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});
