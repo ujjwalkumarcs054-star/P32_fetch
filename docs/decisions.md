@@ -98,3 +98,22 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
   - Phase 5 tests use **synthetic** offline fixtures only (`tests/fixtures/p32/`) and never call `sec.gov`.
   - `primary_doc.xml` vs `-index.json` fallback filename consistency across historical SEC filings remains **UNVERIFIED** against live SEC filings (fallback is implemented and tested offline).
   - Full live Form D XML tag variations (`revenueRange` vs `aggregateNetAssetValueRange`, `yearOfInc` element shape, multi-issuer edge cases) remain **UNVERIFIED** until Phase 6/live verification; `parser.ts` degrades gracefully on missing elements and records unknown element names.
+
+---
+
+## Phase 6 Implementation Notes, Collector Safeguards & Retention Decisions (P32)
+
+- **Related-person data retention decision:** **KEEP WITH FILING FOR NOW, REVISIT BEFORE DEPLOY.** `signals.funding_related_persons` rows (`name` and `roles` only, no addresses) remain linked via `ON DELETE CASCADE` to `signals.funding_events` and are never deleted independently until pre-deploy owner review.
+- **Cross-process SEC rate limiting (`src/p32/edgar-client.ts`, `migrations/004_signals_p32_collector_state.sql`):**
+  - Every network-capable `EdgarClient` **requires** `createPgSecRateGate(signalsPool)` backed by `pg_advisory_xact_lock` on `"signals".sec_rate_limit_state`. The slot (`next_slot_at`) or shared `403`/`429` `pause_until` is reserved in a short `<2 ms` DB transaction and Node sleeps strictly **outside** the transaction so pool connections are never held idle.
+  - `signals_app` holds strictly `SELECT, UPDATE` privileges on `"signals".sec_rate_limit_state` (no `INSERT` or `DELETE`); `fetch_app` has zero privileges on the `"signals"` schema.
+  - `src/server.ts` and route handlers must never import or instantiate `EdgarClient`; only P32 collector/CLI flows talk to SEC.
+- **Migration-before-app deploy order (`scripts/migrate.ts`, `src/server.ts`):**
+  - The `migrate` service (`docker compose --profile migrate run --rm migrate` / `scripts/migrate.ts` using `MIGRATION_DATABASE_URL`) **must run before starting `app`** on every deploy and schema upgrade.
+  - At startup, `src/server.ts` verifies `LATEST_SCHEMA_MIGRATION` (`004_signals_p32_collector_state.sql`) is present in `"fetch".schema_migrations` and fails fast with a sanitized error if missing or outdated.
+- **Single-collector locking, dedupe & weekly reconciliation safety (`src/p32/collector.ts`, `src/p32/dedupe.ts`):**
+  - `collectDays` and `reconcileWeeklyIndex` acquire a session-level `pg_try_advisory_lock`; any concurrent collector exits cleanly with zero writes.
+  - Orphan `D/A` filings create an explicit `orphan_amendment = true` root stub that never counts as a new event (`countNewNonFundEvents` excludes `orphan_amendment`, `D/A`, `is_fund`, and `deleted_in_sec_index`), and is promoted cleanly (`ON CONFLICT DO UPDATE ... WHERE orphan_amendment = true`) if its root `D` arrives later.
+  - Partial fetch/parse failures leave the missing accession out of `"signals".funding_events` so the next run retries it automatically, and `verifyIndexVsDbCounts` reports any index-vs-DB count mismatch rather than passing silently.
+  - Weekly reconciliation never deletes rows: it aborts without flagging anything (recording the abort in `"signals".collector_runs`) if the index fetch fails, is empty, is truncated, or would flag `> 5%` of active in-window filings; if a previously flagged filing reappears, `deleted_in_sec_index` and `deleted_detected_at` are cleared.
+- **Phase 6 offline status:** Phase 6 remains offline-only using synthetic fixtures (still **UNVERIFIED** against live `sec.gov` rebuild indexes until explicit owner approval for live SEC calls).

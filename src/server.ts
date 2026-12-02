@@ -23,7 +23,7 @@ import {
   verifyStaticBearerToken,
   type TokenStore,
 } from './shared/auth.js';
-import { createPool, healthCheckDb } from './shared/db.js';
+import { createPool, healthCheckDb, verifyLatestMigration } from './shared/db.js';
 import { MetricsRegistry } from './shared/metrics.js';
 import { sanitizeErrorMessage } from './shared/sanitize.js';
 
@@ -151,6 +151,13 @@ async function start(): Promise<void> {
     throw new Error('METRICS_TOKEN environment variable is required');
   }
   const pool = createPool(config.databaseUrl);
+
+  try {
+    await verifyLatestMigration(pool);
+  } catch (err) {
+    await pool.end().catch(() => undefined);
+    throw err;
+  }
 
   const app = await buildServer({ config, pool });
 

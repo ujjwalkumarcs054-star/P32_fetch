@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+
 export const SEC_HARD_MAX_RPS = 3;
 
 export interface AppConfig {
@@ -64,6 +66,31 @@ function validatePgIdentifier(raw: string | undefined, fallback: string, name: s
     throw new Error(`Invalid SQL identifier for ${name}`);
   }
   return val;
+}
+
+export interface TestDbUrls {
+  migrationDatabaseUrl: string;
+  signalsDatabaseUrl: string;
+  fetchDatabaseUrl: string;
+}
+
+/**
+ * Loads env values from local .env only when running tests or demos directly from workspace root
+ * without --env-file; keeps all process.env reads centralized in src/config.ts.
+ */
+export function loadTestDbUrls(env: NodeJS.ProcessEnv = process.env): TestDbUrls {
+  if (!env['MIGRATION_DATABASE_URL'] && fs.existsSync('.env')) {
+    process.loadEnvFile('.env');
+  }
+  const migrationDatabaseUrl = env['MIGRATION_DATABASE_URL']?.trim();
+  const signalsDatabaseUrl = env['SIGNALS_DATABASE_URL']?.trim();
+  const fetchDatabaseUrl = env['DATABASE_URL']?.trim();
+  if (!migrationDatabaseUrl || !signalsDatabaseUrl || !fetchDatabaseUrl) {
+    throw new Error(
+      'MIGRATION_DATABASE_URL, SIGNALS_DATABASE_URL, and DATABASE_URL are required for integration DB',
+    );
+  }
+  return { migrationDatabaseUrl, signalsDatabaseUrl, fetchDatabaseUrl };
 }
 
 export function loadMigrationConfig(env: NodeJS.ProcessEnv = process.env): MigrationConfig {

@@ -1,6 +1,9 @@
+import type { Pool } from 'pg';
 import { Agent, fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse } from 'undici';
 import { SEC_HARD_MAX_RPS } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
+
+export const SEC_RATE_ADVISORY_LOCK_ID = 70320001;
 
 export const ALLOWED_SEC_ORIGINS = new Set<string>([
   'https://www.sec.gov',
@@ -64,8 +67,135 @@ export interface EdgarTestHooks {
   sleepFn?: (ms: number) => Promise<void>;
 }
 
+export interface SecRateGate {
+  readonly kind: 'postgres' | 'memory-test';
+  acquireSlot(minIntervalMs: number): Promise<void>;
+  triggerPause(pauseMs: number): Promise<void>;
+}
+
+/**
+ * Shared cross-process Postgres SEC rate limiter.
+ * Reserves the next slot in a short transaction guarded by pg_advisory_xact_lock
+ * on signals.sec_rate_limit_state, then sleeps strictly outside the transaction.
+ */
+export function createPgSecRateGate(
+  pool: Pool,
+  opts?: { sleepFn?: (ms: number) => Promise<void> },
+): SecRateGate {
+  const sleepFn =
+    opts?.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  return {
+    kind: 'postgres',
+    async acquireSlot(minIntervalMs: number): Promise<void> {
+      let waitMs = 0;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1)', [SEC_RATE_ADVISORY_LOCK_ID]);
+        const res = await client.query<{ wait_ms: number }>(
+          `WITH cur AS (
+             SELECT GREATEST(now(), next_slot_at, pause_until) AS target_ts
+             FROM "signals".sec_rate_limit_state
+             WHERE id = 1
+             FOR UPDATE
+           )
+           UPDATE "signals".sec_rate_limit_state s
+           SET next_slot_at = cur.target_ts + ($1::double precision * interval '1 millisecond')
+           FROM cur
+           WHERE s.id = 1
+           RETURNING GREATEST(0, EXTRACT(EPOCH FROM (cur.target_ts - now())) * 1000.0)::double precision AS wait_ms`,
+          [minIntervalMs],
+        );
+        if ((res.rowCount ?? 0) === 0) {
+          throw new EdgarClientError(
+            'sec_fetch_failed',
+            'signals.sec_rate_limit_state seed row missing (run migration 004)',
+          );
+        }
+        waitMs = Number(res.rows[0]?.wait_ms ?? 0);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        // Release DB connection immediately before sleeping!
+        client.release();
+      }
+
+      if (waitMs > 0) {
+        await sleepFn(Math.ceil(waitMs));
+      }
+    },
+
+    async triggerPause(pauseMs: number): Promise<void> {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1)', [SEC_RATE_ADVISORY_LOCK_ID]);
+        await client.query(
+          `UPDATE "signals".sec_rate_limit_state
+           SET pause_until = GREATEST(pause_until, now() + ($1::double precision * interval '1 millisecond')),
+               next_slot_at = GREATEST(next_slot_at, now() + ($1::double precision * interval '1 millisecond'))
+           WHERE id = 1`,
+          [pauseMs],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+  };
+}
+
+/**
+ * Deterministic in-memory rate gate for fake-clock unit tests ONLY.
+ * Real network EdgarClient instances refuse non-Postgres gates.
+ */
+export function createMemoryTestRateGate(opts?: {
+  nowMs?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
+}): SecRateGate {
+  const nowMs = opts?.nowMs ?? (() => Date.now());
+  const sleepFn =
+    opts?.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let queueTail: Promise<void> = Promise.resolve();
+  let nextSlotMs = 0;
+  let pauseUntilMs = 0;
+
+  return {
+    kind: 'memory-test',
+    async acquireSlot(minIntervalMs: number): Promise<void> {
+      const task = queueTail.then(async () => {
+        const now = nowMs();
+        const targetMs = Math.max(now, nextSlotMs, pauseUntilMs);
+        const waitMs = targetMs - now;
+        if (waitMs > 0) {
+          await sleepFn(waitMs);
+        }
+        const afterSleep = nowMs();
+        const base = Math.max(afterSleep, targetMs);
+        nextSlotMs = base + minIntervalMs;
+      });
+      queueTail = task.catch(() => undefined);
+      return task;
+    },
+    async triggerPause(pauseMs: number): Promise<void> {
+      const target = nowMs() + pauseMs;
+      pauseUntilMs = Math.max(pauseUntilMs, target);
+      nextSlotMs = Math.max(nextSlotMs, target);
+    },
+  };
+}
+
 export interface EdgarClientOptions {
   secUserAgent: string | null | undefined;
+  /** Shared Postgres pool to build mandatory PgSecRateGate, or explicit SecRateGate. */
+  signalsPool?: Pool;
+  rateGate?: SecRateGate;
   /** Hard-capped in code at SEC_HARD_MAX_RPS (3 req/s). Config may lower but never raise it. */
   maxRps?: number;
   maxRetries?: number;
@@ -171,6 +301,99 @@ function buildFilingUrls(cikRaw: string, accessionNo: string): {
  * Parses EDGAR daily form.YYYYMMDD.idx content and retains Form D and D/A rows only.
  * Supports both fixed-width space-aligned EDGAR form.idx columns and pipe-delimited fixtures.
  */
+export function parseDailyFormIndexStrict(content: string): {
+  totalDataRows: number;
+  entries: DailyIndexEntry[];
+} {
+  if (content.trim().length === 0) {
+    throw new EdgarClientError('invalid_index', 'SEC index payload is empty');
+  }
+
+  const lines = content.split(/\r?\n/);
+  let foundSeparator = false;
+  let totalDataRows = 0;
+  const entries: DailyIndexEntry[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!foundSeparator) {
+      if (/^-{5,}/.test(line.trim())) {
+        foundSeparator = true;
+      }
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let formTypeRaw: string;
+    let companyName: string;
+    let cikRaw: string;
+    let dateFiledRaw: string;
+    let fileName: string;
+
+    if (trimmed.includes('|')) {
+      const parts = trimmed.split('|').map((s) => s.trim());
+      if (parts.length < 5 || !parts[0] || !parts[2] || !parts[3] || !parts[4]) {
+        throw new EdgarClientError('invalid_index', 'Truncated or malformed pipe-delimited index row');
+      }
+      formTypeRaw = parts[0];
+      companyName = parts[1] ?? '';
+      cikRaw = parts[2];
+      dateFiledRaw = parts[3];
+      fileName = parts[4];
+    } else {
+      const colMatch =
+        /^(\S+)\s+(.+?)\s+(\d{1,10})\s+(\d{4}-\d{2}-\d{2}|\d{8})\s+(edgar\/data\/\S+)$/i.exec(
+          trimmed,
+        );
+      if (!colMatch) {
+        throw new EdgarClientError('invalid_index', 'Truncated or malformed EDGAR index row');
+      }
+      formTypeRaw = colMatch[1]!;
+      companyName = colMatch[2]!.trim();
+      cikRaw = colMatch[3]!;
+      dateFiledRaw = colMatch[4]!;
+      fileName = colMatch[5]!;
+    }
+
+    totalDataRows += 1;
+
+    if (formTypeRaw !== 'D' && formTypeRaw !== 'D/A') {
+      continue;
+    }
+
+    const accessionNo = extractAccessionFromFileName(fileName);
+    if (!accessionNo) {
+      throw new EdgarClientError('invalid_index', `Malformed EDGAR file name in index: ${fileName}`);
+    }
+
+    const dateFiled = /^\d{8}$/.test(dateFiledRaw)
+      ? `${dateFiledRaw.slice(0, 4)}-${dateFiledRaw.slice(4, 6)}-${dateFiledRaw.slice(6, 8)}`
+      : dateFiledRaw;
+
+    const urls = buildFilingUrls(cikRaw, accessionNo);
+    entries.push({
+      formType: formTypeRaw,
+      companyName,
+      cik: urls.cik,
+      dateFiled,
+      fileName,
+      accessionNo,
+      primaryXmlUrl: urls.primaryXmlUrl,
+      indexJsonUrl: urls.indexJsonUrl,
+    });
+  }
+
+  if (!foundSeparator) {
+    throw new EdgarClientError('invalid_index', 'SEC index missing header separator (truncated)');
+  }
+  if (totalDataRows === 0) {
+    throw new EdgarClientError('invalid_index', 'SEC index contains zero data rows');
+  }
+
+  return { totalDataRows, entries };
+}
+
 export function parseDailyFormIndex(content: string): DailyIndexEntry[] {
   const lines = content.split(/\r?\n/);
   let inRows = false;
@@ -289,14 +512,10 @@ export class EdgarClient {
   private readonly pauseOnBlockMs: number;
   private readonly maxResponseBytes: number;
   private readonly requestTimeoutMs: number;
-  private readonly nowMs: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly rateGate: SecRateGate;
   private readonly dispatcher?: Dispatcher;
   private readonly ownedAgent?: Agent;
-
-  private queueTail: Promise<void> = Promise.resolve();
-  private nextSlotMs = 0;
-  private pauseUntilMs = 0;
 
   constructor(options: EdgarClientOptions) {
     this.userAgent = validateSecUserAgent(options.secUserAgent);
@@ -314,9 +533,22 @@ export class EdgarClient {
     this.pauseOnBlockMs = options.pauseOnBlockMs ?? SEC_PAUSE_ON_BLOCK_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? SEC_DEFAULT_MAX_XML_BYTES;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
-    this.nowMs = options.testHooks?.nowMs ?? (() => Date.now());
     this.sleepFn =
       options.testHooks?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+    if (options.rateGate?.kind === 'postgres') {
+      this.rateGate = options.rateGate;
+    } else if (options.signalsPool) {
+      this.rateGate = createPgSecRateGate(options.signalsPool, { sleepFn: this.sleepFn });
+    } else if (options.testHooks?.createDispatcher && options.rateGate?.kind === 'memory-test') {
+      // Strictly permitted only for offline unit tests with an injected fixture dispatcher.
+      this.rateGate = options.rateGate;
+    } else {
+      throw new EdgarClientError(
+        'invalid_index',
+        'EdgarClient requires a Postgres SecRateGate (or signalsPool) for SEC network requests',
+      );
+    }
 
     if (options.testHooks?.createDispatcher) {
       this.dispatcher = options.testHooks.createDispatcher();
@@ -332,24 +564,8 @@ export class EdgarClient {
     }
   }
 
-  /**
-   * Serializes every SEC HTTP request (including retries and redirect hops) through one 3 req/s limiter.
-   */
   private async acquireSlot(): Promise<void> {
-    const task = this.queueTail.then(async () => {
-      const now = this.nowMs();
-      const targetMs = Math.max(now, this.nextSlotMs, this.pauseUntilMs);
-      const waitMs = targetMs - now;
-      if (waitMs > 0) {
-        await this.sleepFn(waitMs);
-      }
-      const afterSleep = this.nowMs();
-      const base = Math.max(afterSleep, targetMs);
-      this.nextSlotMs = base + this.minIntervalMs;
-    });
-
-    this.queueTail = task.catch(() => undefined);
-    return task;
+    await this.rateGate.acquireSlot(this.minIntervalMs);
   }
 
   private async readBodyWithLimit(res: UndiciResponse): Promise<string> {
@@ -449,7 +665,7 @@ export class EdgarClient {
 
         if (response.status === 403 || response.status === 429) {
           await response.body?.cancel();
-          this.pauseUntilMs = Math.max(this.pauseUntilMs, this.nowMs() + this.pauseOnBlockMs);
+          await this.rateGate.triggerPause(this.pauseOnBlockMs);
           if (attempt < this.maxRetries) {
             attempt += 1;
             continue;

@@ -160,6 +160,19 @@ export async function grantRuntimeSchemaPrivileges(
     await client.query(
       `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "signals" TO ${signalsIdent}`,
     );
+
+    const secRateTable = await client.query(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = 'signals' AND table_name = 'sec_rate_limit_state'`,
+    );
+    if ((secRateTable.rowCount ?? 0) > 0) {
+      await client.query(
+        `REVOKE ALL ON TABLE "signals".sec_rate_limit_state FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+      );
+      await client.query(
+        `GRANT SELECT, UPDATE ON TABLE "signals".sec_rate_limit_state TO ${signalsIdent}`,
+      );
+    }
+
     await client.query(`ALTER ROLE ${signalsIdent} SET search_path = "signals"`);
 
     await client.query('COMMIT');
@@ -178,6 +191,35 @@ export function createPool(connectionString: string): Pool {
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
   });
+}
+
+export const LATEST_SCHEMA_MIGRATION = '004_signals_p32_collector_state.sql';
+
+export async function verifyLatestMigration(
+  pool: Pick<Pool, 'query'>,
+  requiredVersion = LATEST_SCHEMA_MIGRATION,
+): Promise<void> {
+  let result;
+  try {
+    result = await pool.query(
+      'SELECT 1 FROM "fetch".schema_migrations WHERE version = $1 LIMIT 1',
+      [requiredVersion],
+    );
+  } catch (err) {
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === '42P01' || pgCode === '3F000') {
+      throw new Error(
+        `Database schema missing (expected migration ${requiredVersion}); run migrate before starting app`,
+      );
+    }
+    throw err;
+  }
+
+  if ((result.rowCount ?? 0) === 0) {
+    throw new Error(
+      `Database schema out of date (missing migration ${requiredVersion}); run migrate before starting app`,
+    );
+  }
 }
 
 export async function healthCheckDb(pool: Pool): Promise<boolean> {

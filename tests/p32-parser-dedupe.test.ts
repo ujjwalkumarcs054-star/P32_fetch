@@ -2,14 +2,17 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { Pool } from 'pg';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
 import { loadConfig, loadMigrationConfig, SEC_HARD_MAX_RPS } from '../src/config.js';
 import {
   buildDailyIndexUrl,
+  createMemoryTestRateGate,
   EdgarClient,
   EdgarClientError,
   parseDailyFormIndex,
+  parseDailyFormIndexStrict,
   validateSecUrl,
   validateSecUserAgent,
 } from '../src/p32/edgar-client.js';
@@ -18,6 +21,7 @@ import {
   FormDParseError,
   parseFormDXml,
 } from '../src/p32/parser.js';
+import { LATEST_SCHEMA_MIGRATION, verifyLatestMigration } from '../src/shared/db.js';
 
 // SYNTHETIC Form D XML fixtures only (never calls sec.gov; SEC live schema variants remain UNVERIFIED).
 const SYNTHETIC_FORM_D_XML = `<?xml version="1.0"?>
@@ -147,11 +151,40 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     const lowered = loadConfig({ ...baseEnv, SEC_MAX_RPS: '1.5' });
     expect(lowered.secMaxRps).toBe(1.5);
 
+    const mockAgent = new MockAgent();
+    mockAgent.disableNetConnect();
     const client = new EdgarClient({
       secUserAgent: raised.secUserAgent,
+      rateGate: createMemoryTestRateGate(),
       maxRps: 10,
+      testHooks: { createDispatcher: () => mockAgent },
     });
     expect(client.effectiveMaxRps).toBe(3);
+  });
+
+  it('requires Postgres rateGate for live network EdgarClient and forbids server/routes from importing edgar-client', async () => {
+    // Refuses to instantiate without a Postgres rate gate or offline MockAgent fixture dispatcher
+    expect(() => new EdgarClient({ secUserAgent: 'NamekartResearch/1.0 (ops@example.com)' })).toThrowError(
+      EdgarClientError,
+    );
+
+    const mockAgent = new MockAgent();
+    expect(
+      () =>
+        new EdgarClient({
+          secUserAgent: 'NamekartResearch/1.0 (ops@example.com)',
+          rateGate: createMemoryTestRateGate(),
+        }),
+    ).toThrowError(EdgarClientError);
+    await mockAgent.close();
+
+    // Server and HTTP route files must never import edgar-client or construct EdgarClient
+    const protectedFiles = ['src/server.ts', 'src/fetch/routes.ts'];
+    for (const rel of protectedFiles) {
+      const content = await fs.readFile(path.resolve(rel), 'utf8');
+      expect(content).not.toMatch(/edgar-client/i);
+      expect(content).not.toMatch(/\bEdgarClient\b/);
+    }
   });
 
   it('refuses SEC requests when SEC_USER_AGENT or contact email is missing (never invents an address)', () => {
@@ -175,12 +208,17 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
 
     const client = new EdgarClient({
       secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
-      maxRps: 10, // should stay hard-capped at 3 req/s (334 ms interval)
-      testHooks: {
-        createDispatcher: () => mockAgent,
+      rateGate: createMemoryTestRateGate({
         nowMs: () => fakeNow,
         sleepFn: async (ms: number) => {
           sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+      }),
+      maxRps: 10, // should stay hard-capped at 3 req/s (334 ms interval)
+      testHooks: {
+        createDispatcher: () => mockAgent,
+        sleepFn: async (ms: number) => {
           fakeNow += ms;
         },
       },
@@ -229,6 +267,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
 
     const client = new EdgarClient({
       secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
+      rateGate: createMemoryTestRateGate({ sleepFn: async () => undefined }),
       testHooks: {
         createDispatcher: () => mockAgent,
         sleepFn: async () => undefined,
@@ -263,6 +302,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
 
     const client = new EdgarClient({
       secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
+      rateGate: createMemoryTestRateGate({ sleepFn: async () => undefined }),
       maxRetries: 0,
       testHooks: {
         createDispatcher: () => mockAgent,
@@ -307,12 +347,17 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
 
     const client = new EdgarClient({
       secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
-      maxRetries: 1,
-      testHooks: {
-        createDispatcher: () => mockAgent,
+      rateGate: createMemoryTestRateGate({
         nowMs: () => fakeNow,
         sleepFn: async (ms: number) => {
           sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+      }),
+      maxRetries: 1,
+      testHooks: {
+        createDispatcher: () => mockAgent,
+        sleepFn: async (ms: number) => {
           fakeNow += ms;
         },
       },
@@ -420,6 +465,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
 
     const smallCapClient = new EdgarClient({
       secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
+      rateGate: createMemoryTestRateGate({ sleepFn: async () => undefined }),
       maxResponseBytes: 1024,
       testHooks: { createDispatcher: () => mockAgent },
     });
@@ -481,5 +527,46 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     }
     expect(combined).not.toContain(fakeMigSecret);
     expect(combined).not.toContain(fakeMigUrl);
+  });
+
+  it('detects empty/truncated daily indexes cleanly and verifies LATEST_SCHEMA_MIGRATION at startup', async () => {
+    expect(() => parseDailyFormIndexStrict('')).toThrowError(EdgarClientError);
+    expect(() => parseDailyFormIndexStrict('Form Type  Company Name\n')).toThrowError(
+      EdgarClientError,
+    );
+    expect(() =>
+      parseDailyFormIndexStrict('Form Type  Company Name\n----------\nD  CutOffCorpWithoutCikOrFile'),
+    ).toThrowError(EdgarClientError);
+
+    expect(LATEST_SCHEMA_MIGRATION).toBe('004_signals_p32_collector_state.sql');
+
+    const missingTablePool = {
+      async query() {
+        const err = new Error('relation "fetch.schema_migrations" does not exist') as Error & {
+          code?: string;
+        };
+        err.code = '42P01';
+        throw err;
+      },
+    } as unknown as Pick<Pool, 'query'>;
+    await expect(verifyLatestMigration(missingTablePool)).rejects.toThrowError(
+      /004_signals_p32_collector_state\.sql/,
+    );
+
+    const outdatedPool = {
+      async query() {
+        return { rowCount: 0, rows: [] };
+      },
+    } as unknown as Pick<Pool, 'query'>;
+    await expect(verifyLatestMigration(outdatedPool)).rejects.toThrowError(
+      /004_signals_p32_collector_state\.sql/,
+    );
+
+    const upToDatePool = {
+      async query() {
+        return { rowCount: 1, rows: [{ '?column?': 1 }] };
+      },
+    } as unknown as Pick<Pool, 'query'>;
+    await expect(verifyLatestMigration(upToDatePool)).resolves.toBeUndefined();
   });
 });

@@ -63,3 +63,10 @@ done
 
 - Bind the service to `127.0.0.1:3000` (or internal private VPC/tailnet interface only).
 - **Never expose `GET /metrics` through any public reverse proxy / ingress.** Even though `GET /metrics` requires `Authorization: Bearer <METRICS_TOKEN>`, `/metrics` is an internal Prometheus scrape endpoint and must be blocked (`403`/`404`) at the public edge proxy, reachable only from internal monitoring over loopback or private network.
+
+---
+
+## 4. Deploy & Migration Order
+
+- Always run the owner-privileged `migrate` step **before** starting or rolling `app` (`docker compose --profile migrate run --rm migrate`), never passing `MIGRATION_DATABASE_URL` to `app`.
+- `app` connects strictly as unprivileged runtime roles (`fetch_app` / `signals_app`) and refuses to boot if the expected latest schema migration in `"fetch".schema_migrations` (`004_signals_p32_collector_state.sql`) has not been applied.

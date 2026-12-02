@@ -1,0 +1,539 @@
+import { performance } from 'node:perf_hooks';
+import type { Pool, PoolClient } from 'pg';
+import { sanitizeErrorMessage } from '../shared/sanitize.js';
+import { hasNonOrphanFiling, storeParsedFormD } from './dedupe.js';
+import {
+  parseDailyFormIndexStrict,
+  type DailyIndexEntry,
+  type EdgarClient,
+} from './edgar-client.js';
+import { parseFormDXml } from './parser.js';
+
+export const COLLECTOR_ADVISORY_LOCK_ID = 70320002;
+export const WEEKLY_MAX_DELETE_RATIO = 0.05; // Abort if > 5% of in-window filings would be flagged
+
+export interface DayIndexCount {
+  day: string;
+  skipped404: boolean;
+  dCount: number;
+  daCount: number;
+  totalFormD: number;
+}
+
+export interface MultiIndexCountResult {
+  daysChecked: number;
+  skippedDays: number;
+  daysWithData: number;
+  totalD: number;
+  totalDA: number;
+  totalFormD: number;
+  perDay: DayIndexCount[];
+  entries: DailyIndexEntry[];
+}
+
+export interface CollectDayReport {
+  day: string;
+  skipped404: boolean;
+  indexTotal: number;
+  fetched: number;
+  parsed: number;
+  failed: number;
+  skippedExisting: number;
+  insertedNew: number;
+  insertedAmendment: number;
+  promotedOrphanRoot: number;
+  durationMs: number;
+}
+
+export interface CollectRunResult {
+  exitedDueToLock: boolean;
+  message: string;
+  days: CollectDayReport[];
+  totalFailed: number;
+}
+
+export interface IndexDbComparison {
+  matched: boolean;
+  indexCount: number;
+  dbCount: number;
+  missingAccessions: string[];
+  extraDbAccessions: string[];
+}
+
+export interface WeeklyReconcileResult {
+  exitedDueToLock: boolean;
+  aborted: boolean;
+  abortReason: string | null;
+  inWindowCount: number;
+  flaggedCount: number;
+  restoredCount: number;
+}
+
+async function acquireCollectorSessionLock(
+  pool: Pool,
+): Promise<PoolClient | null> {
+  const client = await pool.connect();
+  try {
+    const res = await client.query<{ acquired: boolean }>(
+      'SELECT pg_try_advisory_lock($1) AS acquired',
+      [COLLECTOR_ADVISORY_LOCK_ID],
+    );
+    if (!res.rows[0]?.acquired) {
+      client.release();
+      return null;
+    }
+    return client;
+  } catch (err) {
+    client.release();
+    throw err;
+  }
+}
+
+async function releaseCollectorSessionLock(client: PoolClient | null): Promise<void> {
+  if (!client) return;
+  try {
+    await client.query('SELECT pg_advisory_unlock($1)', [COLLECTOR_ADVISORY_LOCK_ID]);
+  } finally {
+    client.release();
+  }
+}
+
+export async function recordCollectorRun(
+  pool: Pool,
+  entry: {
+    day: string;
+    runType: 'daily' | 'weekly_reconcile';
+    status: 'ok' | 'skipped_404' | 'partial_failure' | 'aborted';
+    rowsByType: Record<string, unknown>;
+    fetched: number;
+    parsed: number;
+    failed: number;
+    durationMs: number;
+    errorSummary?: string | null;
+  },
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO "signals".collector_runs
+      (day, run_type, status, rows_by_type, fetched, parsed, failed, duration_ms, error_summary)
+     VALUES ($1::date, $2, $3, $4::jsonb, $5, $6, $7, $8, $9)`,
+    [
+      entry.day,
+      entry.runType,
+      entry.status,
+      JSON.stringify(entry.rowsByType),
+      entry.fetched,
+      entry.parsed,
+      entry.failed,
+      entry.durationMs,
+      entry.errorSummary ?? null,
+    ],
+  );
+}
+
+/**
+ * Counts D and D/A rows across N daily indexes (skipping 404 weekends/holidays).
+ */
+export async function countDailyIndexes(
+  client: EdgarClient,
+  days: string[],
+): Promise<MultiIndexCountResult> {
+  const perDay: DayIndexCount[] = [];
+  const allEntries: DailyIndexEntry[] = [];
+  let skippedDays = 0;
+  let daysWithData = 0;
+  let totalD = 0;
+  let totalDA = 0;
+
+  for (const day of days) {
+    const res = await client.fetchDailyIndex(day);
+    if (res.skipped) {
+      skippedDays += 1;
+      perDay.push({ day, skipped404: true, dCount: 0, daCount: 0, totalFormD: 0 });
+      continue;
+    }
+
+    daysWithData += 1;
+    let dCount = 0;
+    let daCount = 0;
+    for (const row of res.entries) {
+      if (row.formType === 'D') dCount += 1;
+      else daCount += 1;
+      allEntries.push(row);
+    }
+    totalD += dCount;
+    totalDA += daCount;
+    perDay.push({
+      day,
+      skipped404: false,
+      dCount,
+      daCount,
+      totalFormD: res.entries.length,
+    });
+  }
+
+  return {
+    daysChecked: days.length,
+    skippedDays,
+    daysWithData,
+    totalD,
+    totalDA,
+    totalFormD: allEntries.length,
+    perDay,
+    entries: allEntries,
+  };
+}
+
+/**
+ * Verifies Postgres signals.funding_events row counts against expected daily index counts.
+ * Reports any missing accessions as matched=false (never silently passes on partial failure).
+ */
+export async function verifyIndexVsDbCounts(
+  pool: Pool,
+  indexEntries: DailyIndexEntry[],
+  coveredDays: string[],
+): Promise<IndexDbComparison> {
+  const expectedSet = new Set(indexEntries.map((e) => e.accessionNo));
+  const dbRes = await pool.query<{ accession_no: string }>(
+    `SELECT accession_no
+     FROM "signals".funding_events
+     WHERE NOT orphan_amendment
+       AND filed_date = ANY($1::date[])`,
+    [coveredDays],
+  );
+
+  const dbSet = new Set(dbRes.rows.map((r) => r.accession_no));
+  const missingAccessions = [...expectedSet].filter((acc) => !dbSet.has(acc));
+  const extraDbAccessions = [...dbSet].filter((acc) => !expectedSet.has(acc));
+
+  return {
+    matched: missingAccessions.length === 0 && expectedSet.size === dbSet.size,
+    indexCount: expectedSet.size,
+    dbCount: dbSet.size,
+    missingAccessions,
+    extraDbAccessions,
+  };
+}
+
+/**
+ * Runs P32 daily Form D / D/A collection across the target day list under a
+ * session-level advisory lock (single concurrent collector only).
+ */
+export async function collectDays(deps: {
+  pool: Pool;
+  client: EdgarClient;
+  days: string[];
+  logWarning?: (msg: string) => void;
+}): Promise<CollectRunResult> {
+  const lockClient = await acquireCollectorSessionLock(deps.pool);
+  if (!lockClient) {
+    return {
+      exitedDueToLock: true,
+      message: 'Another P32 collector run holds the advisory lock; exiting cleanly with zero writes.',
+      days: [],
+      totalFailed: 0,
+    };
+  }
+
+  const dayReports: CollectDayReport[] = [];
+  let totalFailed = 0;
+
+  try {
+    for (const day of deps.days) {
+      const start = performance.now();
+      const idxResult = await deps.client.fetchDailyIndex(day);
+
+      if (idxResult.skipped) {
+        const durationMs = Math.round(performance.now() - start);
+        await recordCollectorRun(deps.pool, {
+          day,
+          runType: 'daily',
+          status: 'skipped_404',
+          rowsByType: { D: 0, 'D/A': 0 },
+          fetched: 0,
+          parsed: 0,
+          failed: 0,
+          durationMs,
+        });
+        dayReports.push({
+          day,
+          skipped404: true,
+          indexTotal: 0,
+          fetched: 0,
+          parsed: 0,
+          failed: 0,
+          skippedExisting: 0,
+          insertedNew: 0,
+          insertedAmendment: 0,
+          promotedOrphanRoot: 0,
+          durationMs,
+        });
+        continue;
+      }
+
+      // Process D rows before D/A rows within the same day batch cleanly.
+      const orderedEntries = [...idxResult.entries].sort((a, b) => {
+        if (a.formType === b.formType) return a.accessionNo.localeCompare(b.accessionNo);
+        return a.formType === 'D' ? -1 : 1;
+      });
+
+      const dCount = orderedEntries.filter((e) => e.formType === 'D').length;
+      const daCount = orderedEntries.length - dCount;
+      let fetched = 0;
+      let parsed = 0;
+      let failed = 0;
+      let skippedExisting = 0;
+      let insertedNew = 0;
+      let insertedAmendment = 0;
+      let promotedOrphanRoot = 0;
+
+      for (const entry of orderedEntries) {
+        try {
+          if (await hasNonOrphanFiling(deps.pool, entry.accessionNo)) {
+            skippedExisting += 1;
+            continue;
+          }
+
+          const xmlRes = await deps.client.fetchFormDXml(entry);
+          fetched += 1;
+
+          const parsedForm = parseFormDXml(xmlRes.rawXml);
+          parsed += 1;
+
+          // Privacy guard: log only tag names if unknown elements exist, never XML or names.
+          if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
+            deps.logWarning(
+              `Form D ${entry.accessionNo} contained unmapped tags: ${parsedForm.unknownElements.join(', ')}`,
+            );
+          }
+
+          const dedupeRes = await storeParsedFormD(deps.pool, {
+            accessionNo: entry.accessionNo,
+            filedDate: entry.dateFiled || day,
+            rawXml: xmlRes.rawXml,
+            sourceUrl: xmlRes.url,
+            parsed: parsedForm,
+          });
+
+          if (dedupeRes.outcome === 'inserted_new') insertedNew += 1;
+          else if (dedupeRes.outcome === 'inserted_amendment') insertedAmendment += 1;
+          else if (dedupeRes.outcome === 'promoted_orphan_root') promotedOrphanRoot += 1;
+        } catch (err) {
+          failed += 1;
+          totalFailed += 1;
+          if (deps.logWarning) {
+            deps.logWarning(`Form D ${entry.accessionNo} failed: ${sanitizeErrorMessage(err)}`);
+          }
+        }
+      }
+
+      const durationMs = Math.round(performance.now() - start);
+      await recordCollectorRun(deps.pool, {
+        day,
+        runType: 'daily',
+        status: failed > 0 ? 'partial_failure' : 'ok',
+        rowsByType: { D: dCount, 'D/A': daCount, skipped_existing: skippedExisting },
+        fetched,
+        parsed,
+        failed,
+        durationMs,
+        errorSummary: failed > 0 ? `${failed} filing(s) failed fetch or parse` : null,
+      });
+
+      dayReports.push({
+        day,
+        skipped404: false,
+        indexTotal: orderedEntries.length,
+        fetched,
+        parsed,
+        failed,
+        skippedExisting,
+        insertedNew,
+        insertedAmendment,
+        promotedOrphanRoot,
+        durationMs,
+      });
+    }
+
+    return {
+      exitedDueToLock: false,
+      message: 'Collector run completed.',
+      days: dayReports,
+      totalFailed,
+    };
+  } finally {
+    await releaseCollectorSessionLock(lockClient);
+  }
+}
+
+/**
+ * Reconciles stored filings against a rebuilt weekly EDGAR index.
+ * Safety guards:
+ * - Aborts and marks nothing if index fetch fails, is empty, or is truncated.
+ * - Aborts and marks nothing if > 5% of in-window active rows would be flagged.
+ * - Records every run and abort in signals.collector_runs.
+ * - Only sets/clears deleted_in_sec_index (never deletes rows).
+ */
+export async function reconcileWeeklyIndex(deps: {
+  pool: Pool;
+  client: EdgarClient;
+  weeklyIndexUrl: string;
+  windowStart: string;
+  windowEnd: string;
+  maxDeleteRatio?: number;
+}): Promise<WeeklyReconcileResult> {
+  const lockClient = await acquireCollectorSessionLock(deps.pool);
+  if (!lockClient) {
+    return {
+      exitedDueToLock: true,
+      aborted: true,
+      abortReason: 'Another collector run holds the advisory lock',
+      inWindowCount: 0,
+      flaggedCount: 0,
+      restoredCount: 0,
+    };
+  }
+
+  const start = performance.now();
+  const maxDeleteRatio = deps.maxDeleteRatio ?? WEEKLY_MAX_DELETE_RATIO;
+
+  try {
+    let entries: DailyIndexEntry[];
+    try {
+      const res = await deps.client.getText(deps.weeklyIndexUrl, { allowNotFound: false });
+      const strictParsed = parseDailyFormIndexStrict(res.body);
+      entries = strictParsed.entries;
+    } catch (err) {
+      const reason = sanitizeErrorMessage(err);
+      await recordCollectorRun(deps.pool, {
+        day: deps.windowEnd,
+        runType: 'weekly_reconcile',
+        status: 'aborted',
+        rowsByType: {
+          window_start: deps.windowStart,
+          window_end: deps.windowEnd,
+          aborted: true,
+          abort_reason: reason,
+        },
+        fetched: 0,
+        parsed: 0,
+        failed: 1,
+        durationMs: Math.round(performance.now() - start),
+        errorSummary: reason,
+      });
+      return {
+        exitedDueToLock: false,
+        aborted: true,
+        abortReason: reason,
+        inWindowCount: 0,
+        flaggedCount: 0,
+        restoredCount: 0,
+      };
+    }
+
+    const weeklySet = new Set(entries.map((e) => e.accessionNo));
+    const dbRowsRes = await deps.pool.query<{
+      accession_no: string;
+      deleted_in_sec_index: boolean;
+    }>(
+      `SELECT accession_no, deleted_in_sec_index
+       FROM "signals".funding_events
+       WHERE NOT orphan_amendment
+         AND filed_date BETWEEN $1::date AND $2::date`,
+      [deps.windowStart, deps.windowEnd],
+    );
+
+    const dbRows = dbRowsRes.rows;
+    const toFlag = dbRows
+      .filter((r) => !r.deleted_in_sec_index && !weeklySet.has(r.accession_no))
+      .map((r) => r.accession_no);
+    const toRestore = dbRows
+      .filter((r) => r.deleted_in_sec_index && weeklySet.has(r.accession_no))
+      .map((r) => r.accession_no);
+
+    const activeCount = dbRows.filter((r) => !r.deleted_in_sec_index).length;
+    if (activeCount > 0 && toFlag.length / activeCount > maxDeleteRatio) {
+      const reason = `Aborted weekly reconciliation: ${toFlag.length}/${activeCount} rows (${((toFlag.length / activeCount) * 100).toFixed(1)}%) exceed ${(maxDeleteRatio * 100).toFixed(0)}% threshold`;
+      await recordCollectorRun(deps.pool, {
+        day: deps.windowEnd,
+        runType: 'weekly_reconcile',
+        status: 'aborted',
+        rowsByType: {
+          window_start: deps.windowStart,
+          window_end: deps.windowEnd,
+          in_window: dbRows.length,
+          candidate_flag_count: toFlag.length,
+          aborted: true,
+          abort_reason: reason,
+        },
+        fetched: 1,
+        parsed: entries.length,
+        failed: 0,
+        durationMs: Math.round(performance.now() - start),
+        errorSummary: reason,
+      });
+      return {
+        exitedDueToLock: false,
+        aborted: true,
+        abortReason: reason,
+        inWindowCount: dbRows.length,
+        flaggedCount: 0,
+        restoredCount: 0,
+      };
+    }
+
+    const client = await deps.pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (toFlag.length > 0) {
+        await client.query(
+          `UPDATE "signals".funding_events
+           SET deleted_in_sec_index = true, deleted_detected_at = now()
+           WHERE accession_no = ANY($1::text[])`,
+          [toFlag],
+        );
+      }
+      if (toRestore.length > 0) {
+        await client.query(
+          `UPDATE "signals".funding_events
+           SET deleted_in_sec_index = false, deleted_detected_at = NULL
+           WHERE accession_no = ANY($1::text[])`,
+          [toRestore],
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    await recordCollectorRun(deps.pool, {
+      day: deps.windowEnd,
+      runType: 'weekly_reconcile',
+      status: 'ok',
+      rowsByType: {
+        window_start: deps.windowStart,
+        window_end: deps.windowEnd,
+        in_window: dbRows.length,
+        flagged_deleted: toFlag.length,
+        restored: toRestore.length,
+      },
+      fetched: 1,
+      parsed: entries.length,
+      failed: 0,
+      durationMs: Math.round(performance.now() - start),
+    });
+
+    return {
+      exitedDueToLock: false,
+      aborted: false,
+      abortReason: null,
+      inWindowCount: dbRows.length,
+      flaggedCount: toFlag.length,
+      restoredCount: toRestore.length,
+    };
+  } finally {
+    await releaseCollectorSessionLock(lockClient);
+  }
+}

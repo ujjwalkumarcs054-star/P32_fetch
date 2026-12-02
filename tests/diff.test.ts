@@ -153,6 +153,12 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
       },
       {
         args: ['--import', 'tsx', path.resolve('scripts/migrate.ts')],
+        extraEnv: { MIGRATION_DATABASE_URL: fakeDbUrl },
+        forbidden: ['cli_super_secret_pw', fakeDbUrl],
+      },
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/collect-p32.ts')],
+        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl },
         forbidden: ['cli_super_secret_pw', fakeDbUrl],
       },
       {
