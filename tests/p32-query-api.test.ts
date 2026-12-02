@@ -1,0 +1,588 @@
+import type { FastifyInstance } from 'fastify';
+import { MockAgent } from 'undici';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { AppConfig } from '../src/config.js';
+import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
+import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
+import { escapeCsvCell, escapeIlikePattern, MAX_CSV_ROWS } from '../src/p32/routes.js';
+import { buildServer } from '../src/server.js';
+import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
+import { createThrowawayTestDb, type ThrowawayTestDb } from './helpers/throwaway-db.js';
+
+const IDX_HEADER = [
+  'Description:           SYNTHETIC Daily Index of Forms (OFFLINE PHASE 7 QUERY API & BACKFILL TEST)',
+  'Last Data Received:    Nov 11 2026',
+  '',
+  'Form Type   Company Name                                                  CIK         Date Filed  File Name',
+  '---------------------------------------------------------------------------------------------------------------------------------------------',
+].join('\n');
+
+function makeFormDXml(opts: {
+  formType: 'D' | 'D/A';
+  cik: string;
+  companyName: string;
+  industry?: string;
+  state?: string;
+  offeringAmount?: string;
+  previousAccessionNo?: string;
+}): string {
+  const prevTag = opts.previousAccessionNo
+    ? `<previousAccessionNumber>${opts.previousAccessionNo}</previousAccessionNumber>`
+    : '';
+  return `<?xml version="1.0"?>
+<edgarSubmission>
+  <submissionType>${opts.formType}</submissionType>
+  <primaryIssuer>
+    <cik>${opts.cik}</cik>
+    <entityName>${opts.companyName}</entityName>
+    <issuerAddress><city>Austin</city><stateOrCountry>${opts.state ?? 'TX'}</stateOrCountry></issuerAddress>
+    <entityType>Corporation</entityType>
+  </primaryIssuer>
+  <relatedPersonsList>
+    <relatedPersonInfo>
+      <relatedPersonName><firstName>SecretRelated</firstName><lastName>PersonName</lastName></relatedPersonName>
+      <relatedPersonAddress><street1>742 Evergreen Terrace</street1><zipCode>78701</zipCode></relatedPersonAddress>
+      <relatedPersonRelationshipList><relationship>Director</relationship></relatedPersonRelationshipList>
+    </relatedPersonInfo>
+  </relatedPersonsList>
+  <offeringData>
+    <industryGroup><industryGroupType>${opts.industry ?? 'Other Technology'}</industryGroupType></industryGroup>
+    <typeOfFiling>
+      <newOrAmendment><isAmendment>${opts.formType === 'D/A' ? 'true' : 'false'}</isAmendment>${prevTag}</newOrAmendment>
+      <dateOfFirstSale><value>2026-10-15</value></dateOfFirstSale>
+    </typeOfFiling>
+    <offeringSalesAmounts><totalOfferingAmount>${opts.offeringAmount ?? '3000000'}</totalOfferingAmount><totalAmountSold>500000</totalAmountSold></offeringSalesAmounts>
+    <investors><totalNumberAlreadyInvested>3</totalNumberAlreadyInvested></investors>
+  </offeringData>
+</edgarSubmission>`;
+}
+
+describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Backfill', { timeout: 90_000 }, () => {
+  let db: ThrowawayTestDb;
+  let app: FastifyInstance;
+
+  const noScopeToken = generateRawToken();
+  const readOnlyToken = generateRawToken();
+  const opsToken = generateRawToken();
+  const limitedRpmToken = generateRawToken();
+
+  const tokenStore: TokenStore = {
+    async listActiveTokens() {
+      return [
+        {
+          caller_name: 'legacy-fetch-caller',
+          token_hash: hashToken(noScopeToken),
+          requests_per_minute: 60,
+          render_budget_per_day: 100,
+          allowed_modes: ['static'],
+          max_bytes: 5 * 1024 * 1024,
+          scopes: [],
+        },
+        {
+          caller_name: 'signals',
+          token_hash: hashToken(readOnlyToken),
+          requests_per_minute: 200,
+          render_budget_per_day: 0,
+          allowed_modes: ['static'],
+          max_bytes: 5 * 1024 * 1024,
+          scopes: ['signals:read'],
+        },
+        {
+          caller_name: 'signals-ops',
+          token_hash: hashToken(opsToken),
+          requests_per_minute: 60,
+          render_budget_per_day: 0,
+          allowed_modes: ['static'],
+          max_bytes: 5 * 1024 * 1024,
+          scopes: ['signals:read', 'signals:ops'],
+        },
+        {
+          caller_name: 'tight-rpm-caller',
+          token_hash: hashToken(limitedRpmToken),
+          requests_per_minute: 2,
+          render_budget_per_day: 0,
+          allowed_modes: ['static'],
+          max_bytes: 5 * 1024 * 1024,
+          scopes: ['signals:read'],
+        },
+      ];
+    },
+  };
+
+  beforeAll(async () => {
+    db = await createThrowawayTestDb();
+
+    const cfg: AppConfig = {
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      databaseUrl: db.fetchUrl,
+      signalsRoDatabaseUrl: db.signalsRoUrl,
+      botInfoUrl: 'https://example.com/bot',
+      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      defaultTimeoutMs: 5000,
+      renderDefaultTimeoutMs: 20000,
+      maxTimeoutMs: 30000,
+      defaultMaxBytes: 5 * 1024 * 1024,
+      maxDecompressedBytes: 20 * 1024 * 1024,
+      browserMaxConcurrent: 2,
+      browserMaxQueue: 10,
+      browserRecyclePages: 200,
+      browserRecycleMinutes: 30,
+      shotsDir: '/tmp/phase7-test-unused',
+      shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+      domainMinIntervalMs: 2000,
+      robotsCacheTtlMs: 86_400_000,
+      metricsToken: generateRawToken(),
+    };
+
+    app = await buildServer({
+      config: cfg,
+      pool: db.fetchPool,
+      signalsRoPool: db.signalsRoPool,
+      tokenStore,
+    });
+  });
+
+  afterAll(async () => {
+    if (app) await app.close();
+    if (db) await db.drop();
+  });
+
+  it('enforces signals_ro SELECT-only access on safe views, 5s statement_timeout, and zero access to raw tables', async () => {
+    // 5s statement timeout must be configured on signals_ro
+    const stRes = await db.signalsRoPool.query<{ statement_timeout: string }>('SHOW statement_timeout');
+    expect(stRes.rows[0]?.statement_timeout).toBe('5s');
+
+    // View column inspection: zero raw_xml or related-person columns on any signals_ro view
+    const colRes = await db.signalsRoPool.query<{ table_name: string; column_name: string }>(
+      `SELECT table_name, column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'signals'
+         AND table_name IN ('funding_rounds_v', 'funding_events_public_v', 'collector_status_v')
+       ORDER BY table_name, ordinal_position`,
+    );
+    const colsByView = new Map<string, string[]>();
+    for (const row of colRes.rows) {
+      const list = colsByView.get(row.table_name) ?? [];
+      list.push(row.column_name);
+      colsByView.set(row.table_name, list);
+      expect(row.column_name).not.toBe('raw_xml');
+    }
+    expect(colsByView.get('funding_rounds_v')?.length).toBeGreaterThan(20);
+    expect(colsByView.get('funding_events_public_v')?.length).toBeGreaterThan(20);
+    expect(colsByView.get('collector_status_v')).toEqual([
+      'id',
+      'day',
+      'run_type',
+      'status',
+      'rows_by_type',
+      'fetched',
+      'parsed',
+      'failed',
+      'duration_ms',
+      'error_summary',
+      'ran_at',
+    ]);
+
+    // signals_ro CAN SELECT from all 3 views
+    await expect(db.signalsRoPool.query('SELECT COUNT(*) FROM "signals".funding_rounds_v')).resolves.toBeDefined();
+    await expect(db.signalsRoPool.query('SELECT COUNT(*) FROM "signals".funding_events_public_v')).resolves.toBeDefined();
+    await expect(db.signalsRoPool.query('SELECT COUNT(*) FROM "signals".collector_status_v')).resolves.toBeDefined();
+
+    // signals_ro CANNOT read raw tables or write anywhere or read fetch schema
+    for (const forbiddenSql of [
+      'SELECT * FROM "signals".funding_events LIMIT 1',
+      'SELECT * FROM "signals".funding_related_persons LIMIT 1',
+      'SELECT * FROM "signals".collector_runs LIMIT 1',
+      'SELECT * FROM "signals".sec_rate_limit_state LIMIT 1',
+      'SELECT * FROM "fetch".api_tokens LIMIT 1',
+      `UPDATE "signals".funding_rounds_v SET company_name = 'x'`,
+    ]) {
+      await expect(db.signalsRoPool.query(forbiddenSql)).rejects.toThrow(/permission denied|cannot update/i);
+    }
+  });
+
+  it('enforces auth, explicit token scopes (signals:read vs signals:ops), and per-caller rate limits', async () => {
+    // Missing auth -> 401
+    for (const url of [
+      '/v1/funding-events',
+      '/v1/funding-events/0001000001-26-000001',
+      '/v1/companies/1000001/events',
+      '/v1/collector/status',
+    ]) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(401);
+    }
+
+    // Valid token with NO scopes -> 403 on all 4 endpoints
+    for (const url of [
+      '/v1/funding-events',
+      '/v1/funding-events/0001000001-26-000001',
+      '/v1/companies/1000001/events',
+      '/v1/collector/status',
+    ]) {
+      const res = await app.inject({
+        method: 'GET',
+        url,
+        headers: { authorization: `Bearer ${noScopeToken}` },
+      });
+      expect(res.statusCode).toBe(403);
+    }
+
+    // signals:read token -> 200 on read routes, 403 on /v1/collector/status
+    const readOk = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(readOk.statusCode).toBe(200);
+
+    const opsDenied = await app.inject({
+      method: 'GET',
+      url: '/v1/collector/status',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(opsDenied.statusCode).toBe(403);
+
+    // signals:ops token -> 200 on /v1/collector/status
+    const opsOk = await app.inject({
+      method: 'GET',
+      url: '/v1/collector/status',
+      headers: { authorization: `Bearer ${opsToken}` },
+    });
+    expect(opsOk.statusCode).toBe(200);
+
+    // Existing per-caller rate limit applied to P32 routes (2 rpm -> 3rd returns 429 with Retry-After)
+    const r1 = await app.inject({ method: 'GET', url: '/v1/funding-events', headers: { authorization: `Bearer ${limitedRpmToken}` } });
+    const r2 = await app.inject({ method: 'GET', url: '/v1/funding-events', headers: { authorization: `Bearer ${limitedRpmToken}` } });
+    const r3 = await app.inject({ method: 'GET', url: '/v1/funding-events', headers: { authorization: `Bearer ${limitedRpmToken}` } });
+    expect(r1.statusCode).toBe(200);
+    expect(r2.statusCode).toBe(200);
+    expect(r3.statusCode).toBe(429);
+    expect(r3.headers['retry-after']).toBeDefined();
+    expect(r3.json().error).toBe('rate_limited');
+  });
+
+  it('sanitizes postgres DB URLs in collector_status_v and GET /v1/collector/status', async () => {
+    const secretUrl = 'postgres://user:secret@host/db';
+    await db.signalsPool.query(
+      `INSERT INTO "signals".collector_runs
+         (day, run_type, status, rows_by_type, fetched, parsed, failed, duration_ms, error_summary)
+       VALUES ('2026-10-05', 'daily', 'aborted', '{}'::jsonb, 1, 0, 1, 100, $1)`,
+      [`Failed connecting to ${secretUrl} while polling`],
+    );
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/v1/collector/status',
+      headers: { authorization: `Bearer ${opsToken}` },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.body).not.toContain('secret');
+    expect(statusRes.body).not.toContain(secretUrl);
+    expect(statusRes.body).toContain('[REDACTED_DB_URL]');
+  });
+
+  it('validates query params, escapes %/_/\\ in q ILIKE searches, neutralizes CSV formula injection, omits PII/raw_xml, and flags X-Truncated', async () => {
+    // Unit escape checks
+    expect(escapeIlikePattern('100%_\\test')).toBe('100\\%\\_\\\\test');
+    expect(escapeCsvCell('=cmd|calc')).toBe("'=cmd|calc");
+    expect(escapeCsvCell('+1+2')).toBe("'+1+2");
+    expect(escapeCsvCell('-2+3')).toBe("'-2+3");
+    expect(escapeCsvCell('@SUM(A1)')).toBe("'@SUM(A1)");
+    expect(escapeCsvCell('\t=EVIL')).toBe("'\t=EVIL");
+    expect(escapeCsvCell('\r=EVIL')).toBe('"\'\r=EVIL"');
+
+    // Invalid params -> 400
+    for (const badUrl of [
+      '/v1/funding-events?since=2026-99-99',
+      '/v1/funding-events?min_amount=-5',
+      '/v1/funding-events?limit=101',
+      '/v1/funding-events?cursor=not-valid-base64',
+      '/v1/funding-events/not-an-accession',
+      '/v1/companies/not-digits/events',
+    ]) {
+      const badRes = await app.inject({
+        method: 'GET',
+        url: badUrl,
+        headers: { authorization: `Bearer ${readOnlyToken}` },
+      });
+      expect(badRes.statusCode).toBe(400);
+    }
+
+    // Seed special-character companies + formula-injection company + normal filings + related persons
+    const seedFilings: Array<{ acc: string; cik: string; name: string; state: string; fund: boolean }> = [
+      { acc: '0009000001-26-000001', cik: '0009000001', name: 'Alpha % Boost Inc', state: 'TX', fund: false },
+      { acc: '0009000002-26-000001', cik: '0009000002', name: 'Beta_Corp', state: 'TX', fund: false },
+      { acc: '0009000003-26-000001', cik: '0009000003', name: 'Gamma \\ Slash LLC', state: 'TX', fund: false },
+      { acc: '0009000004-26-000001', cik: '0009000004', name: '=CMD|calc Evil Formula Co', state: 'NY', fund: false },
+      { acc: '0009000005-26-000001', cik: '0009000005', name: 'Hidden Fund Investors LP', state: 'DE', fund: true },
+    ];
+
+    for (const f of seedFilings) {
+      const ev = await db.signalsPool.query<{ id: number }>(
+        `INSERT INTO "signals".funding_events
+           (accession_no, form_type, filed_date, cik, company_name, normalized_name,
+            hq_state_or_country, industry_group, is_fund, looks_like_vehicle,
+            offering_amount, is_amendment, round_root_accession, orphan_amendment, raw_xml, source_url)
+         VALUES ($1, 'D', '2026-10-15', $2, $3, $4, $5, $6, $7, $7, 5000000, false, $1, false, '<edgarSubmission>RAW_XML_SECRET</edgarSubmission>', 'https://www.sec.gov/x.xml')
+         RETURNING id`,
+        [
+          f.acc,
+          f.cik,
+          f.name,
+          f.name.toLowerCase(),
+          f.state,
+          f.fund ? 'Pooled Investment Fund' : 'Other Technology',
+          f.fund,
+        ],
+      );
+      await db.signalsPool.query(
+        `INSERT INTO "signals".funding_related_persons (event_id, name, roles) VALUES ($1, 'SecretRelated PersonName', ARRAY['Director'])`,
+        [ev.rows[0]!.id],
+      );
+    }
+
+    // Exact wildcard-escaping ILIKE tests
+    const qPct = await app.inject({
+      method: 'GET',
+      url: `/v1/funding-events?q=${encodeURIComponent('%')}`,
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(qPct.json().events.map((e: { company_name: string }) => e.company_name)).toEqual([
+      'Alpha % Boost Inc',
+    ]);
+
+    const qUnderscore = await app.inject({
+      method: 'GET',
+      url: `/v1/funding-events?q=${encodeURIComponent('_')}`,
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(qUnderscore.json().events.map((e: { company_name: string }) => e.company_name)).toEqual([
+      'Beta_Corp',
+    ]);
+
+    const qSlash = await app.inject({
+      method: 'GET',
+      url: `/v1/funding-events?q=${encodeURIComponent('\\')}`,
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(qSlash.json().events.map((e: { company_name: string }) => e.company_name)).toEqual([
+      'Gamma \\ Slash LLC',
+    ]);
+
+    // Default exclude_funds excludes Alpha Fund, and ZERO PII/raw_xml appears in JSON
+    const defaultFeed = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(defaultFeed.statusCode).toBe(200);
+    expect(defaultFeed.body).not.toContain('SecretRelated PersonName');
+    expect(defaultFeed.body).not.toContain('RAW_XML_SECRET');
+    expect(defaultFeed.body).not.toContain('Hidden Fund Investors LP');
+
+    // CSV formula-injection neutralization + X-Truncated=false + zero PII/raw_xml
+    const csvSmall = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    expect(csvSmall.statusCode).toBe(200);
+    expect(csvSmall.headers['x-truncated']).toBe('false');
+    expect(csvSmall.body).toContain("'=CMD|calc Evil Formula Co");
+    expect(csvSmall.body).not.toContain('SecretRelated PersonName');
+    expect(csvSmall.body).not.toContain('RAW_XML_SECRET');
+
+    // Exceeding MAX_CSV_ROWS (1000) sets X-Truncated: true and returns exactly 1000 data rows
+    await db.signalsPool.query(
+      `INSERT INTO "signals".funding_events
+         (accession_no, form_type, filed_date, cik, company_name, normalized_name,
+          hq_state_or_country, industry_group, is_fund, looks_like_vehicle,
+          offering_amount, is_amendment, round_root_accession, orphan_amendment, raw_xml, source_url)
+       SELECT
+         format('0008%06s-26-000001', g::text),
+         'D',
+         '2026-10-14',
+         format('0008%06s', g::text),
+         format('Bulk Tech %s', g::text),
+         format('bulk tech %s', g::text),
+         'CA',
+         'Other Technology',
+         false,
+         false,
+         1000000,
+         false,
+         format('0008%06s-26-000001', g::text),
+         false,
+         '<edgarSubmission/>',
+         'https://www.sec.gov/bulk.xml'
+       FROM generate_series(1, 1005) AS g`,
+    );
+
+    const csvTrunc = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    expect(csvTrunc.statusCode).toBe(200);
+    expect(csvTrunc.headers['x-truncated']).toBe('true');
+    const csvLines = csvTrunc.body.trim().split('\r\n');
+    expect(csvLines.length).toBe(MAX_CSV_ROWS + 1); // 1 header + 1000 rows
+
+    // Pagination check (limit <= 100, cursor paging with zero duplicates)
+    const p1 = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?state=CA&limit=2',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    const p1Body = p1.json();
+    expect(p1Body.events).toHaveLength(2);
+    expect(p1Body.next_cursor).toBeTruthy();
+
+    const p2 = await app.inject({
+      method: 'GET',
+      url: `/v1/funding-events?state=CA&limit=2&cursor=${encodeURIComponent(p1Body.next_cursor)}`,
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    const p2Body = p2.json();
+    expect(p2Body.events).toHaveLength(2);
+    const ids = [...p1Body.events, ...p2Body.events].map((e: { accession_no: string }) => e.accession_no);
+    expect(new Set(ids).size).toBe(4);
+  });
+
+  it('resumes backfill cleanly after a mid-day interruption, re-checking incomplete days and skipping complete days', async () => {
+    await db.signalsPool.query(
+      `UPDATE "signals".sec_rate_limit_state SET next_slot_at = '-infinity', pause_until = '-infinity' WHERE id = 1`,
+    );
+
+    const mockAgent = new MockAgent();
+    mockAgent.disableNetConnect();
+    const secPool = mockAgent.get('https://www.sec.gov');
+
+    const idxOct01 = [
+      IDX_HEADER,
+      'D           Backfill One Inc                                              7000001     2026-10-01  edgar/data/7000001/0007000001-26-000001.txt',
+      'D           Backfill Two Inc                                              7000002     2026-10-01  edgar/data/7000002/0007000002-26-000002.txt',
+      'D/A         Backfill One Inc                                              7000001     2026-10-01  edgar/data/7000001/0007000001-26-000003.txt',
+    ].join('\n');
+    const idxOct02 = [
+      IDX_HEADER,
+      'D           Backfill Three Inc                                            7000003     2026-10-02  edgar/data/7000003/0007000003-26-000004.txt',
+    ].join('\n');
+
+    let failFilingTwoOnce = true;
+
+    secPool.intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261001.idx', method: 'GET' }).reply(200, idxOct01).persist();
+    secPool.intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261002.idx', method: 'GET' }).reply(200, idxOct02).persist();
+
+    secPool
+      .intercept({ path: '/Archives/edgar/data/7000001/000700000126000001/primary_doc.xml', method: 'GET' })
+      .reply(200, makeFormDXml({ formType: 'D', cik: '7000001', companyName: 'Backfill One Inc' }))
+      .persist();
+    secPool
+      .intercept({ path: '/Archives/edgar/data/7000002/000700000226000002/primary_doc.xml', method: 'GET' })
+      .reply(() => {
+        if (failFilingTwoOnce) {
+          failFilingTwoOnce = false;
+          return { statusCode: 500, data: 'Simulated mid-day interruption' };
+        }
+        return {
+          statusCode: 200,
+          data: makeFormDXml({ formType: 'D', cik: '7000002', companyName: 'Backfill Two Inc' }),
+        };
+      })
+      .persist();
+    secPool
+      .intercept({ path: '/Archives/edgar/data/7000001/000700000126000003/primary_doc.xml', method: 'GET' })
+      .reply(
+        200,
+        makeFormDXml({
+          formType: 'D/A',
+          cik: '7000001',
+          companyName: 'Backfill One Inc',
+          previousAccessionNo: '0007000001-26-000001',
+        }),
+      )
+      .persist();
+    secPool
+      .intercept({ path: '/Archives/edgar/data/7000003/000700000326000004/primary_doc.xml', method: 'GET' })
+      .reply(200, makeFormDXml({ formType: 'D', cik: '7000003', companyName: 'Backfill Three Inc' }))
+      .persist();
+
+    const client = new EdgarClient({
+      secUserAgent: 'NamekartBackfillTest/1.0 (ops@example.invalid)',
+      rateGate: createPgSecRateGate(db.signalsPool),
+      maxRetries: 0,
+      testHooks: { createDispatcher: () => mockAgent },
+    });
+
+    const days = enumerateCalendarDays('2026-10-01', '2026-10-02');
+
+    try {
+      // Run 1: Oct 01 fails mid-day on filing #2 (2/3 stored), Oct 02 completes (1/1)
+      const bf1 = await runBackfill({ pool: db.signalsPool, client, days });
+      expect(bf1.days[0]).toMatchObject({
+        day: '2026-10-01',
+        status: 'partial_failure',
+        indexCount: 3,
+        dbCountBefore: 0,
+        fetched: 2,
+        parsed: 2,
+        failed: 1,
+      });
+      expect(bf1.days[1]).toMatchObject({
+        day: '2026-10-02',
+        status: 'backfilled',
+        indexCount: 1,
+        dbCountBefore: 0,
+        fetched: 1,
+        parsed: 1,
+        failed: 0,
+      });
+
+      // Run 2: resumes -> Oct 01 re-checked and fetches ONLY the 1 missing filing; Oct 02 skipped completely
+      const bf2 = await runBackfill({ pool: db.signalsPool, client, days });
+      expect(bf2.days[0]).toMatchObject({
+        day: '2026-10-01',
+        status: 'backfilled',
+        indexCount: 3,
+        dbCountBefore: 2,
+        fetched: 1,
+        parsed: 1,
+        failed: 0,
+      });
+      expect(bf2.days[1]).toMatchObject({
+        day: '2026-10-02',
+        status: 'already_complete',
+        indexCount: 1,
+        dbCountBefore: 1,
+        fetched: 0,
+      });
+
+      // Verify both GET /v1/funding-events/:accession_no and GET /v1/companies/:cik/events return the round cleanly
+      const eventRes = await app.inject({
+        method: 'GET',
+        url: '/v1/funding-events/0007000001-26-000003',
+        headers: { authorization: `Bearer ${readOnlyToken}` },
+      });
+      expect(eventRes.statusCode).toBe(200);
+      expect(eventRes.json().round_filings.map((r: { form_type: string }) => r.form_type)).toEqual([
+        'D',
+        'D/A',
+      ]);
+
+      const companyRes = await app.inject({
+        method: 'GET',
+        url: '/v1/companies/7000001/events',
+        headers: { authorization: `Bearer ${readOnlyToken}` },
+      });
+      expect(companyRes.statusCode).toBe(200);
+      expect(companyRes.json().cik).toBe('0007000001');
+      expect(companyRes.json().events).toHaveLength(2);
+    } finally {
+      await mockAgent.close();
+    }
+  });
+});

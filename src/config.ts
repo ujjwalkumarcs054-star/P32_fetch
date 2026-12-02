@@ -8,6 +8,7 @@ export interface AppConfig {
   logLevel: string;
   databaseUrl: string;
   signalsDatabaseUrl?: string | null;
+  signalsRoDatabaseUrl?: string | null;
   botInfoUrl: string;
   userAgent: string;
   secUserAgent?: string | null;
@@ -34,6 +35,8 @@ export interface MigrationConfig {
   fetchDbPassword: string | null;
   signalsDbUser: string;
   signalsDbPassword: string | null;
+  signalsRoDbUser: string;
+  signalsRoDbPassword: string | null;
   postgresDb: string;
 }
 
@@ -71,6 +74,7 @@ function validatePgIdentifier(raw: string | undefined, fallback: string, name: s
 export interface TestDbUrls {
   migrationDatabaseUrl: string;
   signalsDatabaseUrl: string;
+  signalsRoDatabaseUrl: string;
   fetchDatabaseUrl: string;
 }
 
@@ -84,13 +88,14 @@ export function loadTestDbUrls(env: NodeJS.ProcessEnv = process.env): TestDbUrls
   }
   const migrationDatabaseUrl = env['MIGRATION_DATABASE_URL']?.trim();
   const signalsDatabaseUrl = env['SIGNALS_DATABASE_URL']?.trim();
+  const signalsRoDatabaseUrl = env['SIGNALS_RO_DATABASE_URL']?.trim();
   const fetchDatabaseUrl = env['DATABASE_URL']?.trim();
-  if (!migrationDatabaseUrl || !signalsDatabaseUrl || !fetchDatabaseUrl) {
+  if (!migrationDatabaseUrl || !signalsDatabaseUrl || !signalsRoDatabaseUrl || !fetchDatabaseUrl) {
     throw new Error(
-      'MIGRATION_DATABASE_URL, SIGNALS_DATABASE_URL, and DATABASE_URL are required for integration DB',
+      'MIGRATION_DATABASE_URL, SIGNALS_DATABASE_URL, SIGNALS_RO_DATABASE_URL, and DATABASE_URL are required for integration DB',
     );
   }
-  return { migrationDatabaseUrl, signalsDatabaseUrl, fetchDatabaseUrl };
+  return { migrationDatabaseUrl, signalsDatabaseUrl, signalsRoDatabaseUrl, fetchDatabaseUrl };
 }
 
 export function loadMigrationConfig(env: NodeJS.ProcessEnv = process.env): MigrationConfig {
@@ -104,6 +109,8 @@ export function loadMigrationConfig(env: NodeJS.ProcessEnv = process.env): Migra
     fetchDbPassword: env['FETCH_DB_PASSWORD']?.trim() || null,
     signalsDbUser: validatePgIdentifier(env['SIGNALS_DB_USER'], 'signals_app', 'SIGNALS_DB_USER'),
     signalsDbPassword: env['SIGNALS_DB_PASSWORD']?.trim() || null,
+    signalsRoDbUser: validatePgIdentifier(env['SIGNALS_RO_DB_USER'], 'signals_ro', 'SIGNALS_RO_DB_USER'),
+    signalsRoDbPassword: env['SIGNALS_RO_DB_PASSWORD']?.trim() || null,
     postgresDb: validatePgIdentifier(env['POSTGRES_DB'], 'fetch_service', 'POSTGRES_DB'),
   };
 }
@@ -152,6 +159,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     logLevel: env['LOG_LEVEL']?.trim() || 'info',
     databaseUrl,
     signalsDatabaseUrl: env['SIGNALS_DATABASE_URL']?.trim() || null,
+    signalsRoDatabaseUrl: env['SIGNALS_RO_DATABASE_URL']?.trim() || null,
     botInfoUrl,
     userAgent: `NamekartFetch/1.0 (+${botInfoUrl})`,
     secUserAgent: env['SEC_USER_AGENT']?.trim() || null,

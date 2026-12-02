@@ -509,7 +509,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       }
 
       expect(exitCode).not.toBe(0);
-      expect(combined).toContain('004_signals_p32_collector_state.sql');
+      expect(combined).toContain('005_signals_readonly_views.sql');
       if (secretPw) {
         expect(combined).not.toContain(secretPw);
       }

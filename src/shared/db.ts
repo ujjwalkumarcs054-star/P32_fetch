@@ -7,6 +7,8 @@ export interface RoleBootstrapOptions {
   fetchDbPassword: string | null;
   signalsDbUser: string;
   signalsDbPassword: string | null;
+  signalsRoDbUser: string;
+  signalsRoDbPassword: string | null;
   postgresDb: string;
 }
 
@@ -32,6 +34,7 @@ export async function ensureRuntimeRolesAndSchemas(
     const ownerIdent = escapeIdent(ownerRole);
     const fetchIdent = escapeIdent(opts.fetchDbUser);
     const signalsIdent = escapeIdent(opts.signalsDbUser);
+    const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
     const dbIdent = escapeIdent(opts.postgresDb);
 
     await client.query('BEGIN');
@@ -73,6 +76,24 @@ export async function ensureRuntimeRolesAndSchemas(
       await client.query(`ALTER ROLE ${signalsIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
     }
 
+    const signalsRoExists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [
+      opts.signalsRoDbUser,
+    ]);
+    if (signalsRoExists.rowCount === 0) {
+      if (!opts.signalsRoDbPassword) {
+        throw new Error('SIGNALS_RO_DB_PASSWORD is required when creating signals_ro runtime role');
+      }
+      await client.query(
+        `CREATE ROLE ${signalsRoIdent} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.signalsRoDbPassword)}`,
+      );
+    } else if (opts.signalsRoDbPassword) {
+      await client.query(
+        `ALTER ROLE ${signalsRoIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD ${escapeLit(opts.signalsRoDbPassword)}`,
+      );
+    } else {
+      await client.query(`ALTER ROLE ${signalsRoIdent} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
+    }
+
     // Ensure schemas exist and are owned by the migration owner role (not runtime roles).
     await client.query(`CREATE SCHEMA IF NOT EXISTS "fetch" AUTHORIZATION ${ownerIdent}`);
     await client.query(`CREATE SCHEMA IF NOT EXISTS "signals" AUTHORIZATION ${ownerIdent}`);
@@ -107,16 +128,16 @@ export async function ensureRuntimeRolesAndSchemas(
     // Revoke schema/DB creation rights from runtime roles and PUBLIC.
     await client.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
     await client.query(
-      `REVOKE CREATE ON DATABASE ${dbIdent} FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+      `REVOKE CREATE ON DATABASE ${dbIdent} FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
     );
     await client.query(
-      `REVOKE CREATE ON SCHEMA "fetch" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+      `REVOKE CREATE ON SCHEMA "fetch" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
     );
     await client.query(
-      `REVOKE CREATE ON SCHEMA "signals" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+      `REVOKE CREATE ON SCHEMA "signals" FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
     );
     await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
-    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
 
     await client.query('COMMIT');
   } catch (err) {
@@ -129,12 +150,13 @@ export async function ensureRuntimeRolesAndSchemas(
 
 export async function grantRuntimeSchemaPrivileges(
   pool: Pool,
-  opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser'>,
+  opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser' | 'signalsRoDbUser'>,
 ): Promise<void> {
   const client = await pool.connect();
   try {
     const fetchIdent = escapeIdent(opts.fetchDbUser);
     const signalsIdent = escapeIdent(opts.signalsDbUser);
+    const signalsRoIdent = escapeIdent(opts.signalsRoDbUser);
 
     await client.query('BEGIN');
 
@@ -142,9 +164,9 @@ export async function grantRuntimeSchemaPrivileges(
     await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${fetchIdent}`);
     await client.query(`REVOKE ALL ON SCHEMA "signals" FROM ${fetchIdent}`);
 
-    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "fetch" FROM ${signalsIdent}`);
-    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "fetch" FROM ${signalsIdent}`);
-    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}`);
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
+    await client.query(`REVOKE ALL ON SCHEMA "fetch" FROM ${signalsIdent}, ${signalsRoIdent}`);
 
     await client.query(`GRANT USAGE ON SCHEMA "fetch" TO ${fetchIdent}`);
     await client.query(
@@ -166,7 +188,7 @@ export async function grantRuntimeSchemaPrivileges(
     );
     if ((secRateTable.rowCount ?? 0) > 0) {
       await client.query(
-        `REVOKE ALL ON TABLE "signals".sec_rate_limit_state FROM PUBLIC, ${fetchIdent}, ${signalsIdent}`,
+        `REVOKE ALL ON TABLE "signals".sec_rate_limit_state FROM PUBLIC, ${fetchIdent}, ${signalsIdent}, ${signalsRoIdent}`,
       );
       await client.query(
         `GRANT SELECT, UPDATE ON TABLE "signals".sec_rate_limit_state TO ${signalsIdent}`,
@@ -174,6 +196,24 @@ export async function grantRuntimeSchemaPrivileges(
     }
 
     await client.query(`ALTER ROLE ${signalsIdent} SET search_path = "signals"`);
+
+    // Strictly read-only privileges for signals_ro on safe public views ONLY.
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${signalsRoIdent}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${signalsRoIdent}`);
+    await client.query(`GRANT USAGE ON SCHEMA "signals" TO ${signalsRoIdent}`);
+    for (const viewName of ['funding_rounds_v', 'funding_events_public_v', 'collector_status_v']) {
+      const viewExists = await client.query(
+        `SELECT 1 FROM information_schema.views WHERE table_schema = 'signals' AND table_name = $1`,
+        [viewName],
+      );
+      if ((viewExists.rowCount ?? 0) > 0) {
+        await client.query(
+          `GRANT SELECT ON TABLE "signals".${escapeIdent(viewName)} TO ${signalsRoIdent}`,
+        );
+      }
+    }
+    await client.query(`ALTER ROLE ${signalsRoIdent} SET search_path = "signals"`);
+    await client.query(`ALTER ROLE ${signalsRoIdent} SET statement_timeout = '5s'`);
 
     await client.query('COMMIT');
   } catch (err) {
@@ -193,7 +233,7 @@ export function createPool(connectionString: string): Pool {
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '004_signals_p32_collector_state.sql';
+export const LATEST_SCHEMA_MIGRATION = '005_signals_readonly_views.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,

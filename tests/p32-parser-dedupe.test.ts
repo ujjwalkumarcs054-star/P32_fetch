@@ -179,11 +179,39 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     await mockAgent.close();
 
     // Server and HTTP route files must never import edgar-client or construct EdgarClient
-    const protectedFiles = ['src/server.ts', 'src/fetch/routes.ts'];
+    const protectedFiles = ['src/server.ts', 'src/fetch/routes.ts', 'src/p32/routes.ts'];
     for (const rel of protectedFiles) {
       const content = await fs.readFile(path.resolve(rel), 'utf8');
       expect(content).not.toMatch(/edgar-client/i);
       expect(content).not.toMatch(/\bEdgarClient\b/);
+    }
+
+    // Production files (outside config.ts) and CLI scripts must never import loadTestDbUrls or throwaway-db
+    async function listTsFiles(dir: string): Promise<string[]> {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...(await listTsFiles(full)));
+        } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+          files.push(full);
+        }
+      }
+      return files;
+    }
+
+    const srcAndScripts = [
+      ...(await listTsFiles(path.resolve('src'))),
+      ...(await listTsFiles(path.resolve('scripts'))),
+    ];
+    for (const filePath of srcAndScripts) {
+      if (path.resolve(filePath) === path.resolve('src/config.ts')) {
+        continue;
+      }
+      const text = await fs.readFile(filePath, 'utf8');
+      expect(text, `${filePath} must not reference loadTestDbUrls`).not.toMatch(/\bloadTestDbUrls\b/);
+      expect(text, `${filePath} must not import throwaway-db`).not.toMatch(/throwaway-db/i);
     }
   });
 
@@ -538,7 +566,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       parseDailyFormIndexStrict('Form Type  Company Name\n----------\nD  CutOffCorpWithoutCikOrFile'),
     ).toThrowError(EdgarClientError);
 
-    expect(LATEST_SCHEMA_MIGRATION).toBe('004_signals_p32_collector_state.sql');
+    expect(LATEST_SCHEMA_MIGRATION).toBe('005_signals_readonly_views.sql');
 
     const missingTablePool = {
       async query() {
@@ -550,7 +578,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(missingTablePool)).rejects.toThrowError(
-      /004_signals_p32_collector_state\.sql/,
+      /005_signals_readonly_views\.sql/,
     );
 
     const outdatedPool = {
@@ -559,7 +587,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(outdatedPool)).rejects.toThrowError(
-      /004_signals_p32_collector_state\.sql/,
+      /005_signals_readonly_views\.sql/,
     );
 
     const upToDatePool = {

@@ -12,6 +12,7 @@ import {
 } from './fetch/rate-limit.js';
 import { RobotsChecker } from './fetch/robots.js';
 import { registerFetchRoutes } from './fetch/routes.js';
+import { registerP32Routes } from './p32/routes.js';
 import { safeFetchStatic, type SafeFetchTestHooks } from './fetch/safe-fetch.js';
 import {
   createMemorySnapshotStore,
@@ -30,6 +31,7 @@ import { sanitizeErrorMessage } from './shared/sanitize.js';
 export interface BuildServerOptions {
   config: AppConfig;
   pool: Pool | null;
+  signalsRoPool?: Pool | null;
   tokenStore?: TokenStore;
   healthCheck?: () => Promise<boolean>;
   testHooks?: SafeFetchTestHooks;
@@ -142,6 +144,12 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     ...(options.testHooks ? { testHooks: options.testHooks } : {}),
   });
 
+  await registerP32Routes(app, {
+    tokenStore,
+    signalsRoPool: options.signalsRoPool ?? null,
+    usageLimiter,
+  });
+
   return app;
 }
 
@@ -151,20 +159,25 @@ async function start(): Promise<void> {
     throw new Error('METRICS_TOKEN environment variable is required');
   }
   const pool = createPool(config.databaseUrl);
+  const signalsRoPool = config.signalsRoDatabaseUrl
+    ? createPool(config.signalsRoDatabaseUrl)
+    : null;
 
   try {
     await verifyLatestMigration(pool);
   } catch (err) {
     await pool.end().catch(() => undefined);
+    await signalsRoPool?.end().catch(() => undefined);
     throw err;
   }
 
-  const app = await buildServer({ config, pool });
+  const app = await buildServer({ config, pool, signalsRoPool });
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'Shutting down fetch-service');
     await app.close();
     await pool.end();
+    await signalsRoPool?.end();
     process.exit(0);
   };
 

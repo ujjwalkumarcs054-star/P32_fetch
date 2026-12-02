@@ -24,6 +24,8 @@ async function main(): Promise<void> {
       fetchDbPassword: migConfig.fetchDbPassword,
       signalsDbUser: migConfig.signalsDbUser,
       signalsDbPassword: migConfig.signalsDbPassword,
+      signalsRoDbUser: migConfig.signalsRoDbUser,
+      signalsRoDbPassword: migConfig.signalsRoDbPassword,
       postgresDb: migConfig.postgresDb,
     });
 
@@ -32,6 +34,7 @@ async function main(): Promise<void> {
     await grantRuntimeSchemaPrivileges(pool, {
       fetchDbUser: migConfig.fetchDbUser,
       signalsDbUser: migConfig.signalsDbUser,
+      signalsRoDbUser: migConfig.signalsRoDbUser,
     });
 
     if (applied.length === 0) {

@@ -102,7 +102,7 @@ export async function recordCollectorRun(
   pool: Pool,
   entry: {
     day: string;
-    runType: 'daily' | 'weekly_reconcile';
+    runType: 'daily' | 'weekly_reconcile' | 'backfill';
     status: 'ok' | 'skipped_404' | 'partial_failure' | 'aborted';
     rowsByType: Record<string, unknown>;
     fetched: number;
@@ -112,6 +112,7 @@ export async function recordCollectorRun(
     errorSummary?: string | null;
   },
 ): Promise<void> {
+  const safeSummary = entry.errorSummary ? sanitizeErrorMessage(entry.errorSummary) : null;
   await pool.query(
     `INSERT INTO "signals".collector_runs
       (day, run_type, status, rows_by_type, fetched, parsed, failed, duration_ms, error_summary)
@@ -125,7 +126,7 @@ export async function recordCollectorRun(
       entry.parsed,
       entry.failed,
       entry.durationMs,
-      entry.errorSummary ?? null,
+      safeSummary,
     ],
   );
 }
@@ -532,6 +533,195 @@ export async function reconcileWeeklyIndex(deps: {
       inWindowCount: dbRows.length,
       flaggedCount: toFlag.length,
       restoredCount: toRestore.length,
+    };
+  } finally {
+    await releaseCollectorSessionLock(lockClient);
+  }
+}
+
+export interface BackfillDayReport {
+  day: string;
+  status: 'skipped_404' | 'already_complete' | 'backfilled' | 'partial_failure';
+  indexCount: number;
+  dbCountBefore: number;
+  fetched: number;
+  parsed: number;
+  failed: number;
+  durationMs: number;
+}
+
+export interface BackfillRunResult {
+  exitedDueToLock: boolean;
+  message: string;
+  days: BackfillDayReport[];
+  totalFailed: number;
+}
+
+export function enumerateCalendarDays(since: string, until: string): string[] {
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (!dateRe.test(since) || !dateRe.test(until)) {
+    throw new Error('since and until must be YYYY-MM-DD');
+  }
+  const start = new Date(`${since}T00:00:00Z`);
+  const end = new Date(`${until}T00:00:00Z`);
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    start.toISOString().slice(0, 10) !== since ||
+    end.toISOString().slice(0, 10) !== until
+  ) {
+    throw new Error('Invalid calendar date in backfill window');
+  }
+  if (start > end) {
+    throw new Error('since must not be after until');
+  }
+  const out: string[] = [];
+  for (let cur = new Date(start); cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
+    out.push(cur.toISOString().slice(0, 10));
+    if (out.length > 366) {
+      throw new Error('Backfill window cannot exceed 366 calendar days per invocation');
+    }
+  }
+  return out;
+}
+
+/**
+ * Resumable P32 backfill across a date window:
+ * - Protected by single-collector pg_try_advisory_lock and EdgarClient Postgres 3 req/s gate.
+ * - A day is considered complete ONLY when stored non-orphan rows match the day's full index count.
+ * - Any partially ingested day is re-checked and only its missing accessions are fetched.
+ */
+export async function runBackfill(deps: {
+  pool: Pool;
+  client: EdgarClient;
+  days: string[];
+  logWarning?: (msg: string) => void;
+}): Promise<BackfillRunResult> {
+  const lockClient = await acquireCollectorSessionLock(deps.pool);
+  if (!lockClient) {
+    return {
+      exitedDueToLock: true,
+      message: 'Another P32 collector/backfill run holds the advisory lock; exiting cleanly with zero writes.',
+      days: [],
+      totalFailed: 0,
+    };
+  }
+
+  const reports: BackfillDayReport[] = [];
+  let totalFailed = 0;
+
+  try {
+    for (const day of deps.days) {
+      const start = performance.now();
+      const idxRes = await deps.client.fetchDailyIndex(day);
+
+      if (idxRes.skipped) {
+        reports.push({
+          day,
+          status: 'skipped_404',
+          indexCount: 0,
+          dbCountBefore: 0,
+          fetched: 0,
+          parsed: 0,
+          failed: 0,
+          durationMs: Math.round(performance.now() - start),
+        });
+        continue;
+      }
+
+      const orderedEntries = [...idxRes.entries].sort((a, b) => {
+        if (a.formType === b.formType) return a.accessionNo.localeCompare(b.accessionNo);
+        return a.formType === 'D' ? -1 : 1;
+      });
+
+      const preCmp = await verifyIndexVsDbCounts(deps.pool, orderedEntries, [day]);
+      if (preCmp.matched) {
+        reports.push({
+          day,
+          status: 'already_complete',
+          indexCount: preCmp.indexCount,
+          dbCountBefore: preCmp.dbCount,
+          fetched: 0,
+          parsed: 0,
+          failed: 0,
+          durationMs: Math.round(performance.now() - start),
+        });
+        continue;
+      }
+
+      const missingSet = new Set(preCmp.missingAccessions);
+      let fetched = 0;
+      let parsed = 0;
+      let failed = 0;
+      let dCount = 0;
+      let daCount = 0;
+
+      for (const entry of orderedEntries) {
+        if (entry.formType === 'D') dCount += 1;
+        else daCount += 1;
+        if (!missingSet.has(entry.accessionNo)) {
+          continue;
+        }
+        try {
+          const xmlRes = await deps.client.fetchFormDXml(entry);
+          fetched += 1;
+          const parsedForm = parseFormDXml(xmlRes.rawXml);
+          parsed += 1;
+          if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
+            deps.logWarning(
+              `Form D ${entry.accessionNo} contained unmapped tags: ${parsedForm.unknownElements.join(', ')}`,
+            );
+          }
+          await storeParsedFormD(deps.pool, {
+            accessionNo: entry.accessionNo,
+            filedDate: entry.dateFiled || day,
+            rawXml: xmlRes.rawXml,
+            sourceUrl: xmlRes.url,
+            parsed: parsedForm,
+          });
+        } catch (err) {
+          failed += 1;
+          totalFailed += 1;
+          if (deps.logWarning) {
+            deps.logWarning(`Backfill ${entry.accessionNo} failed: ${sanitizeErrorMessage(err)}`);
+          }
+        }
+      }
+
+      const durationMs = Math.round(performance.now() - start);
+      await recordCollectorRun(deps.pool, {
+        day,
+        runType: 'backfill',
+        status: failed > 0 ? 'partial_failure' : 'ok',
+        rowsByType: {
+          D: dCount,
+          'D/A': daCount,
+          missing_before: preCmp.missingAccessions.length,
+        },
+        fetched,
+        parsed,
+        failed,
+        durationMs,
+        errorSummary: failed > 0 ? `${failed} filing(s) failed during backfill` : null,
+      });
+
+      reports.push({
+        day,
+        status: failed > 0 ? 'partial_failure' : 'backfilled',
+        indexCount: preCmp.indexCount,
+        dbCountBefore: preCmp.dbCount,
+        fetched,
+        parsed,
+        failed,
+        durationMs,
+      });
+    }
+
+    return {
+      exitedDueToLock: false,
+      message: 'Backfill run completed.',
+      days: reports,
+      totalFailed,
     };
   } finally {
     await releaseCollectorSessionLock(lockClient);

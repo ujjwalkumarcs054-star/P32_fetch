@@ -142,7 +142,7 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
     expect(logs).not.toContain(fakeDbUrl);
   });
 
-  it('never leaks DATABASE_URL or config values in stdout/stderr of scripts/ on failure', async () => {
+  it('never leaks DATABASE_URL or config values in stdout/stderr of scripts/ on failure', { timeout: 30_000 }, async () => {
     const execFileAsync = promisify(execFile);
     const fakeDbUrl = 'postgres://user:cli_super_secret_pw@127.0.0.1:1/bad_db';
 
@@ -158,6 +158,11 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
       },
       {
         args: ['--import', 'tsx', path.resolve('scripts/collect-p32.ts')],
+        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl },
+        forbidden: ['cli_super_secret_pw', fakeDbUrl],
+      },
+      {
+        args: ['--import', 'tsx', path.resolve('scripts/backfill-p32.ts'), '--since', '2026-10-01', '--until', '2026-10-02'],
         extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl },
         forbidden: ['cli_super_secret_pw', fakeDbUrl],
       },

@@ -1,7 +1,13 @@
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import { createPool } from '../src/shared/db.js';
-import { generateRawToken, hashToken, type FetchMode } from '../src/shared/auth.js';
+import {
+  generateRawToken,
+  hashToken,
+  VALID_TOKEN_SCOPES,
+  type FetchMode,
+  type TokenScope,
+} from '../src/shared/auth.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 const CALLER_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -23,6 +29,7 @@ async function main(): Promise<void> {
       'render-budget': { type: 'string', default: '100' },
       modes: { type: 'string', default: 'static' },
       'max-bytes': { type: 'string', default: '5242880' },
+      scopes: { type: 'string', default: '' },
       rotate: { type: 'boolean', default: false },
     },
   });
@@ -44,6 +51,14 @@ async function main(): Promise<void> {
     throw new Error('--modes must be a comma-separated subset of static,render,auto');
   }
 
+  const scopes = values.scopes
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (scopes.some((s) => !VALID_TOKEN_SCOPES.has(s as TokenScope))) {
+    throw new Error('--scopes must be a comma-separated subset of signals:read,signals:ops');
+  }
+
   const config = loadConfig();
   const pool = createPool(config.databaseUrl);
 
@@ -54,25 +69,26 @@ async function main(): Promise<void> {
     if (values.rotate) {
       await pool.query(
         `INSERT INTO "fetch".api_tokens
-           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes, revoked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NULL)
+           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes, scopes, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::text[], NULL)
          ON CONFLICT (caller_name) DO UPDATE SET
            token_hash = EXCLUDED.token_hash,
            requests_per_minute = EXCLUDED.requests_per_minute,
            render_budget_per_day = EXCLUDED.render_budget_per_day,
            allowed_modes = EXCLUDED.allowed_modes,
            max_bytes = EXCLUDED.max_bytes,
+           scopes = EXCLUDED.scopes,
            revoked_at = NULL`,
-        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes],
+        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes, scopes],
       );
     } else {
       const result = await pool.query(
         `INSERT INTO "fetch".api_tokens
-           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6)
+           (caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes, scopes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::text[])
          ON CONFLICT (caller_name) DO NOTHING
          RETURNING id`,
-        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes],
+        [callerName, tokenHash, rpm, renderBudget, modes, maxBytes, scopes],
       );
       if (result.rowCount === 0) {
         throw new Error(
@@ -84,7 +100,7 @@ async function main(): Promise<void> {
     // Print plaintext token once to stdout; never log or persist plaintext.
     process.stdout.write(
       [
-        `Created token for caller "${callerName}" (modes=${modes.join(',')}, rpm=${rpm}, max_bytes=${maxBytes}).`,
+        `Created token for caller "${callerName}" (modes=${modes.join(',')}, scopes=${scopes.join(',') || 'none'}, rpm=${rpm}, max_bytes=${maxBytes}).`,
         'Save this token now — it is stored hashed and will NOT be shown again:',
         rawToken,
         '',

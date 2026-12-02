@@ -117,3 +117,22 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
   - Partial fetch/parse failures leave the missing accession out of `"signals".funding_events` so the next run retries it automatically, and `verifyIndexVsDbCounts` reports any index-vs-DB count mismatch rather than passing silently.
   - Weekly reconciliation never deletes rows: it aborts without flagging anything (recording the abort in `"signals".collector_runs`) if the index fetch fails, is empty, is truncated, or would flag `> 5%` of active in-window filings; if a previously flagged filing reappears, `deleted_in_sec_index` and `deleted_detected_at` are cleared.
 - **Phase 6 offline status:** Phase 6 remains offline-only using synthetic fixtures (still **UNVERIFIED** against live `sec.gov` rebuild indexes until explicit owner approval for live SEC calls).
+
+---
+
+## Phase 7 Implementation Notes, Query Isolation, CSV & Backfill (P32)
+
+- **Dedicated read-only role `signals_ro` (`SIGNALS_RO_DATABASE_URL`, `migrations/005_signals_readonly_views.sql`):**
+  - The running HTTP server (`app`) connects to `"signals"` exclusively via **`signals_ro`** (`NOSUPERUSER NOCREATEDB NOCREATEROLE`, `search_path = "signals"`, `statement_timeout = '5s'`).
+  - `signals_ro` holds `SELECT` **strictly on three safe views ONLY**: `"signals".funding_rounds_v`, `"signals".funding_events_public_v`, and `"signals".collector_status_v`.
+  - None of those views expose `raw_xml`, `"signals".funding_related_persons`, or `"signals".sec_rate_limit_state`. `collector_status_v` scrubs any `postgres(ql)?://` URIs from `error_summary` in SQL (`regexp_replace`) in addition to TypeScript `sanitizeErrorMessage`.
+  - `signals_ro` has zero `INSERT`/`UPDATE`/`DELETE` privileges, zero access to base `"signals"` tables, and zero access to `"fetch"`. `fetch_app` remains isolated with zero `"signals"` access.
+- **Per-token scopes & Query API limits (`src/shared/auth.ts`, `src/p32/routes.ts`, `scripts/create-token.ts`):**
+  - `"fetch".api_tokens` adds `scopes TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]`. Existing tokens default to `'{}'` and receive `403 forbidden` on all P32 query endpoints until explicitly granted `signals:read` (`/v1/funding-events*`, `/v1/companies/:cik/events`) or `signals:ops` (`/v1/collector/status`) via `scripts/create-token.ts --scopes ...`.
+  - Related-person names and `raw_xml` are **never** returned in any Phase 7 API JSON or CSV response.
+  - All P32 endpoints enforce existing per-caller rate limits (`usageLimiter.consumeRequest`) and parameterized `$1..$n` SQL (`q` search escapes `\`, `%`, `_` before `ILIKE ... ESCAPE '\'`).
+  - JSON `limit` max = `100`; `Accept: text/csv` max = **`MAX_CSV_ROWS = 1000`**, setting response header `X-Truncated: true` when more than `1000` rows match (otherwise `X-Truncated: false`). CSV cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed with `'` before RFC 4180 quoting.
+- **Resumable backfill (`src/p32/collector.ts` `runBackfill`, `scripts/backfill-p32.ts`):**
+  - Shares `pg_try_advisory_lock(70320002)` and `createPgSecRateGate(signalsPool)` (`<= 3 req/s`). A day is skipped only when stored non-orphan rows in `"signals".funding_events` match the day's index count (`verifyIndexVsDbCounts`); partially ingested days are re-checked and only missing accessions are fetched.
+- **Dev-only Postgres host port override (`docker-compose.yml` vs `docker-compose.dev.yml`):**
+  - Production [docker-compose.yml](../docker-compose.yml) exposes **no** database port on the host. [docker-compose.dev.yml](../docker-compose.dev.yml) maps `"127.0.0.1:${POSTGRES_PORT:-15432}:5432"` strictly on loopback for local host tests/demos.

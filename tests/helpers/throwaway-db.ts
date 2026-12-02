@@ -16,15 +16,17 @@ export interface ThrowawayTestDb {
   dbName: string;
   migrationUrl: string;
   signalsUrl: string;
+  signalsRoUrl: string;
   fetchUrl: string;
   signalsPool: Pool;
+  signalsRoPool: Pool;
   fetchPool: Pool;
   drop: () => Promise<void>;
 }
 
 function replaceDbHostForHostRunner(rawUrl: string): string {
   const parsed = new URL(rawUrl);
-  // Allow host-side tests/demo to connect to Compose postgres port bound on 127.0.0.1:15432
+  // Allow host-side tests/demo to connect to Compose postgres port bound on 127.0.0.1:15432 via docker-compose.dev.yml
   if (parsed.hostname === 'postgres' && !fs.existsSync('/.dockerenv')) {
     parsed.hostname = '127.0.0.1';
     parsed.port = '15432';
@@ -58,6 +60,7 @@ export async function createThrowawayTestDb(opts?: {
 
   const migUrl = withDatabaseName(adminBaseUrl, dbName);
   const signalsUrl = withDatabaseName(replaceDbHostForHostRunner(urls.signalsDatabaseUrl), dbName);
+  const signalsRoUrl = withDatabaseName(replaceDbHostForHostRunner(urls.signalsRoDatabaseUrl), dbName);
   const fetchUrl = withDatabaseName(replaceDbHostForHostRunner(urls.fetchDatabaseUrl), dbName);
   const migPool = createPool(migUrl);
 
@@ -69,35 +72,43 @@ export async function createThrowawayTestDb(opts?: {
   try {
     const fetchUser = new URL(fetchUrl).username || 'fetch_app';
     const signalsUser = new URL(signalsUrl).username || 'signals_app';
+    const signalsRoUser = new URL(signalsRoUrl).username || 'signals_ro';
 
     await ensureRuntimeRolesAndSchemas(migPool, {
       fetchDbUser: fetchUser,
       fetchDbPassword: null,
       signalsDbUser: signalsUser,
       signalsDbPassword: null,
+      signalsRoDbUser: signalsRoUser,
+      signalsRoDbPassword: null,
       postgresDb: dbName,
     });
     await runMigrations(migPool, migrationsDir);
     await grantRuntimeSchemaPrivileges(migPool, {
       fetchDbUser: fetchUser,
       signalsDbUser: signalsUser,
+      signalsRoDbUser: signalsRoUser,
     });
   } finally {
     await migPool.end();
   }
 
   const signalsPool = createPool(signalsUrl);
+  const signalsRoPool = createPool(signalsRoUrl);
   const fetchPool = createPool(fetchUrl);
 
   return {
     dbName,
     migrationUrl: migUrl,
     signalsUrl,
+    signalsRoUrl,
     fetchUrl,
     signalsPool,
+    signalsRoPool,
     fetchPool,
     async drop(): Promise<void> {
       await signalsPool.end().catch(() => undefined);
+      await signalsRoPool.end().catch(() => undefined);
       await fetchPool.end().catch(() => undefined);
       try {
         await adminPool.query(

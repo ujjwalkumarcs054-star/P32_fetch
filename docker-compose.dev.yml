@@ -1,0 +1,6 @@
+# Dev-only Compose override exposing Postgres strictly on host loopback 127.0.0.1:15432
+# for host Vitest / CLI integration demos. Production docker-compose.yml exposes NO DB port.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"

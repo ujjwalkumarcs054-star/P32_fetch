@@ -3,6 +3,9 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 
 export type FetchMode = 'static' | 'render' | 'auto';
+export type TokenScope = 'signals:read' | 'signals:ops';
+
+export const VALID_TOKEN_SCOPES = new Set<TokenScope>(['signals:read', 'signals:ops']);
 
 export interface CallerContext {
   callerName: string;
@@ -10,6 +13,7 @@ export interface CallerContext {
   renderBudgetPerDay: number;
   allowedModes: FetchMode[];
   maxBytes: number;
+  scopes?: TokenScope[];
 }
 
 interface TokenRow {
@@ -19,6 +23,7 @@ interface TokenRow {
   render_budget_per_day: number;
   allowed_modes: string[];
   max_bytes: number;
+  scopes?: string[];
 }
 
 export interface TokenStore {
@@ -29,7 +34,8 @@ export function createPgTokenStore(pool: Pool): TokenStore {
   return {
     async listActiveTokens(): Promise<TokenRow[]> {
       const res = await pool.query<TokenRow>(
-        `SELECT caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes
+        `SELECT caller_name, token_hash, requests_per_minute, render_budget_per_day, allowed_modes, max_bytes,
+                COALESCE(scopes, ARRAY[]::TEXT[]) AS scopes
          FROM "fetch".api_tokens
          WHERE revoked_at IS NULL`,
       );
@@ -133,6 +139,9 @@ export async function authenticateBearerToken(
   const allowedModes = matched.allowed_modes.filter(
     (m): m is FetchMode => m === 'static' || m === 'render' || m === 'auto',
   );
+  const scopes = Array.isArray(matched.scopes)
+    ? matched.scopes.filter((s): s is TokenScope => VALID_TOKEN_SCOPES.has(s as TokenScope))
+    : [];
 
   return {
     callerName: matched.caller_name,
@@ -140,6 +149,7 @@ export async function authenticateBearerToken(
     renderBudgetPerDay: matched.render_budget_per_day,
     allowedModes,
     maxBytes: matched.max_bytes,
+    scopes,
   };
 }
 
@@ -160,5 +170,18 @@ export function makeAuthHook(store: TokenStore) {
       return;
     }
     request.caller = caller;
+  };
+}
+
+export function makeScopeHook(requiredScope: TokenScope) {
+  return async function requireScope(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const callerScopes = request.caller?.scopes ?? [];
+    if (!callerScopes.includes(requiredScope)) {
+      await reply.code(403).send({
+        error: 'forbidden',
+        message: `Missing required scope: ${requiredScope}`,
+      });
+      return;
+    }
   };
 }
