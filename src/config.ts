@@ -18,6 +18,7 @@ export interface AppConfig {
   shotsMaxBytes: number;
   domainMinIntervalMs: number;
   robotsCacheTtlMs: number;
+  metricsToken: string | null;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
@@ -109,5 +110,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       24 * 60 * 60 * 1000,
       'ROBOTS_CACHE_TTL_MS',
     ),
+    metricsToken: env['METRICS_TOKEN']?.trim() || null,
   };
 }

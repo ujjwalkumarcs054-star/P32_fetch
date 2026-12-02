@@ -1,9 +1,15 @@
 import type { Pool } from 'pg';
 import { FetchServiceError } from './extract.js';
 
+export interface CallerCurrentUsage {
+  requests_this_minute: number;
+  renders_today_utc: number;
+}
+
 export interface UsageLimiter {
   consumeRequest(callerName: string, requestsPerMinute: number): Promise<void>;
   consumeRender(callerName: string, renderBudgetPerDay: number): Promise<void>;
+  getCurrentUsage(callerName: string): Promise<CallerCurrentUsage>;
 }
 
 /**
@@ -58,6 +64,27 @@ export function createPgUsageLimiter(pool: Pool): UsageLimiter {
         );
       }
     },
+
+    async getCurrentUsage(callerName: string): Promise<CallerCurrentUsage> {
+      const [rpmRes, dayRes] = await Promise.all([
+        pool.query<{ request_count: number }>(
+          `SELECT request_count
+           FROM "fetch".caller_rate_windows
+           WHERE caller_name = $1 AND window_start = date_trunc('minute', now())`,
+          [callerName],
+        ),
+        pool.query<{ render_count: number }>(
+          `SELECT render_count
+           FROM "fetch".caller_daily_renders
+           WHERE caller_name = $1 AND day_utc = (now() AT TIME ZONE 'UTC')::date`,
+          [callerName],
+        ),
+      ]);
+      return {
+        requests_this_minute: rpmRes.rows[0]?.request_count ?? 0,
+        renders_today_utc: dayRes.rows[0]?.render_count ?? 0,
+      };
+    },
   };
 }
 
@@ -69,11 +96,17 @@ export function createMemoryUsageLimiter(now: () => number = () => Date.now()): 
   const rpmCounts = new Map<string, number>();
   const dailyCounts = new Map<string, number>();
 
+  const minuteKey = (callerName: string, nowMs: number) =>
+    `${callerName}:${Math.floor(nowMs / 60_000)}`;
+  const dayKeyFor = (callerName: string, nowMs: number) => {
+    const d = new Date(nowMs);
+    return `${callerName}:${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
+  };
+
   return {
     async consumeRequest(callerName: string, requestsPerMinute: number): Promise<void> {
       const nowMs = now();
-      const minuteBucket = Math.floor(nowMs / 60_000);
-      const key = `${callerName}:${minuteBucket}`;
+      const key = minuteKey(callerName, nowMs);
       const next = (rpmCounts.get(key) ?? 0) + 1;
       rpmCounts.set(key, next);
       if (next > requestsPerMinute) {
@@ -88,8 +121,8 @@ export function createMemoryUsageLimiter(now: () => number = () => Date.now()): 
     },
 
     async consumeRender(callerName: string, renderBudgetPerDay: number): Promise<void> {
-      const d = new Date(now());
-      const dayKey = `${callerName}:${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
+      const nowMs = now();
+      const dayKey = dayKeyFor(callerName, nowMs);
       const next = (dailyCounts.get(dayKey) ?? 0) + 1;
       dailyCounts.set(dayKey, next);
       if (next > renderBudgetPerDay) {
@@ -100,6 +133,14 @@ export function createMemoryUsageLimiter(now: () => number = () => Date.now()): 
           60,
         );
       }
+    },
+
+    async getCurrentUsage(callerName: string): Promise<CallerCurrentUsage> {
+      const nowMs = now();
+      return {
+        requests_this_minute: rpmCounts.get(minuteKey(callerName, nowMs)) ?? 0,
+        renders_today_utc: dailyCounts.get(dayKeyFor(callerName, nowMs)) ?? 0,
+      };
     },
   };
 }

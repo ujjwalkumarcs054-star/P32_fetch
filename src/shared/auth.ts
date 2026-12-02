@@ -88,6 +88,24 @@ function extractBearerToken(authorizationHeader: string | undefined): string | n
   return token;
 }
 
+/**
+ * Constant-time verification of a static Bearer secret (e.g. METRICS_TOKEN).
+ * Fails closed when expectedToken is null/empty. Never logs either value.
+ */
+export function verifyStaticBearerToken(
+  expectedToken: string | null | undefined,
+  authorizationHeader: string | undefined,
+): boolean {
+  if (!expectedToken) {
+    return false;
+  }
+  const candidate = extractBearerToken(authorizationHeader);
+  if (!candidate) {
+    return false;
+  }
+  return constantTimeHashEquals(hashToken(expectedToken), hashToken(candidate));
+}
+
 export async function authenticateBearerToken(
   store: TokenStore,
   authorizationHeader: string | undefined,

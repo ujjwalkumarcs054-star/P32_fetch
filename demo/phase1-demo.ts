@@ -123,6 +123,7 @@ async function main(): Promise<void> {
     shotsMaxBytes: 5 * 1024 * 1024 * 1024,
     domainMinIntervalMs: 50,
     robotsCacheTtlMs: 86_400_000,
+    metricsToken: null,
   };
 
   const app = await buildServer({

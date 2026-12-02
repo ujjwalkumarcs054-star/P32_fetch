@@ -19,8 +19,13 @@ import {
   createPgSnapshotStore,
   type SnapshotStore,
 } from './fetch/storage.js';
-import { createPgTokenStore, type TokenStore } from './shared/auth.js';
+import {
+  createPgTokenStore,
+  verifyStaticBearerToken,
+  type TokenStore,
+} from './shared/auth.js';
 import { createPool, healthCheckDb, runMigrations } from './shared/db.js';
+import { MetricsRegistry } from './shared/metrics.js';
 import { sanitizeErrorMessage } from './shared/sanitize.js';
 
 export interface BuildServerOptions {
@@ -35,6 +40,7 @@ export interface BuildServerOptions {
   rateLimiter?: DomainRateLimiter;
   usageLimiter?: UsageLimiter;
   snapshotStore?: SnapshotStore;
+  metrics?: MetricsRegistry;
 }
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
@@ -81,6 +87,8 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     options.snapshotStore ??
     (options.pool ? createPgSnapshotStore(options.pool) : createMemorySnapshotStore());
 
+  const metrics = options.metrics ?? new MetricsRegistry();
+
   const ownsBrowserPool = !options.browserPool;
   const browserPool =
     options.browserPool ??
@@ -109,6 +117,19 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     return reply.code(200).send({ ok: true, db: 'ok' });
   });
 
+  app.get('/metrics', async (request, reply) => {
+    if (!verifyStaticBearerToken(options.config.metricsToken, request.headers.authorization)) {
+      return reply.code(401).send({
+        error: 'unauthorized',
+        message: 'Valid Bearer token required',
+      });
+    }
+    return reply
+      .code(200)
+      .type('text/plain; version=0.0.4; charset=utf-8')
+      .send(metrics.renderPrometheus(browserPool.getStats()));
+  });
+
   await registerFetchRoutes(app, {
     config: options.config,
     pool: options.pool,
@@ -117,6 +138,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     robotsChecker,
     rateLimiter,
     usageLimiter,
+    metrics,
     snapshotStore,
     ...(options.testHooks ? { testHooks: options.testHooks } : {}),
   });

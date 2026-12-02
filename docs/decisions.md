@@ -65,3 +65,12 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
   - Stored `snapshot` text is capped at **2 MB** uncompressed (`2,097,152` bytes, matching the extracted text cap) before gzip compression.
   - Stored `raw_html` is capped at **5 MB** uncompressed (`5,242,880` bytes) before gzip compression; if raw HTML exceeds 5 MB, it is truncated to 5 MB at UTF-8 character boundaries before compression, and raw HTML is only stored when both `snapshot_key` and `include: ["html"]` are supplied (retained 7 days).
 - **WebP screenshots:** Captured natively via Chromium CDP `Page.captureScreenshot({ format: 'webp', quality: 85, clip })` with full-page height capped at `8000` px and saved to `/data/shots` (no extra npm dependency).
+
+---
+
+## Phase 4 Implementation Notes & Decisions
+
+- **Denylist review:** `HARD_DENYLIST_DOMAINS` kept as seeded in Phase 3 for now; owner will revisit before deploy.
+- **Prometheus `/metrics` implementation (`src/shared/metrics.ts`):** No external observability preset docs were provided, so `/metrics` implements standard Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) with zero new npm dependencies (Section 4). Labels are strictly bounded by fixed allowlists (`mode_used`, `outcome`, `error_code`, `layer`) so hostnames, URLs, caller names, tokens, and `DATABASE_URL` never appear in `/metrics`.
+- **`/metrics` authentication & exposure:** `GET /metrics` requires `Authorization: Bearer <METRICS_TOKEN>` (`METRICS_TOKEN` read in `src/config.ts` only, verified in constant time via `crypto.timingSafeEqual`, failed closed when unset, never logged). `/metrics` **must not be exposed through the public proxy** (internal Prometheus scrape only; also documented in [egress-rules.md](./egress-rules.md)).
+- **`GET /v1/usage`:** Protected by caller Bearer token and strictly scoped to `request.caller.callerName` (current UTC minute/day counters + cumulative `"fetch".fetch_logs` totals).

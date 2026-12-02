@@ -31,6 +31,7 @@ services:
       PORT: ${PORT:-3000}
       HOST: ${HOST:-0.0.0.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      METRICS_TOKEN: ${METRICS_TOKEN:-dev_metrics_token_change_me}
       BOT_INFO_URL: ${BOT_INFO_URL:-https://example.com/bot}
       FETCH_DEFAULT_TIMEOUT_MS: ${FETCH_DEFAULT_TIMEOUT_MS:-10000}
       FETCH_MAX_TIMEOUT_MS: ${FETCH_MAX_TIMEOUT_MS:-30000}

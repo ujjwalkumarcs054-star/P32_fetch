@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import type { AppConfig } from '../config.js';
 import { makeAuthHook, type FetchMode, type TokenStore } from '../shared/auth.js';
+import type { MetricsRegistry } from '../shared/metrics.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import type {
   BrowserPool,
@@ -47,6 +48,7 @@ export interface FetchRouteDeps {
   robotsChecker: RobotsChecker;
   rateLimiter: DomainRateLimiter;
   usageLimiter: UsageLimiter;
+  metrics: MetricsRegistry;
   snapshotStore?: SnapshotStore;
   testHooks?: SafeFetchTestHooks;
 }
@@ -105,6 +107,27 @@ export async function registerFetchRoutes(
 ): Promise<void> {
   const requireAuth = makeAuthHook(deps.tokenStore);
   const snapshotStore = deps.snapshotStore ?? createMemorySnapshotStore();
+  const memoryLogTotals = new Map<
+    string,
+    { total_requests: number; ok_requests: number; error_requests: number; total_bytes: number }
+  >();
+
+  function recordMemoryLogTotal(callerName: string, ok: boolean, bytes: number): void {
+    const cur = memoryLogTotals.get(callerName) ?? {
+      total_requests: 0,
+      ok_requests: 0,
+      error_requests: 0,
+      total_bytes: 0,
+    };
+    cur.total_requests += 1;
+    if (ok) {
+      cur.ok_requests += 1;
+    } else {
+      cur.error_requests += 1;
+    }
+    cur.total_bytes += bytes;
+    memoryLogTotals.set(callerName, cur);
+  }
 
   app.addHook('onRequest', async (request, reply) => {
     const rawUrl = request.raw.url ?? '';
@@ -405,6 +428,12 @@ export async function registerFetchRoutes(
           textHash: result.text_hash,
           errorCode: null,
         });
+        recordMemoryLogTotal(caller.callerName, true, result.bytes);
+        deps.metrics.recordFetch({
+          modeUsed: result.mode_used,
+          outcome: 'ok',
+          durationMs: Math.round(performance.now() - startTime),
+        });
 
         return reply.code(200).send({
           id: result.id,
@@ -480,10 +509,83 @@ export async function registerFetchRoutes(
           textHash: null,
           errorCode,
         });
+        recordMemoryLogTotal(caller.callerName, false, 0);
+        deps.metrics.recordFetch({
+          modeUsed: mode === 'render' ? 'render' : 'static',
+          outcome: 'error',
+          errorCode,
+          durationMs: totalMs,
+        });
 
         return reply.code(httpStatus).send({
           error: errorCode,
           message,
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/v1/usage',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const caller = request.caller!;
+      try {
+        const current = await deps.usageLimiter.getCurrentUsage(caller.callerName);
+
+        let totals: {
+          total_requests: number;
+          ok_requests: number;
+          error_requests: number;
+          total_bytes: number;
+        };
+
+        if (deps.pool) {
+          const res = await deps.pool.query<{
+            total_requests: string;
+            ok_requests: string;
+            error_requests: string;
+            total_bytes: string;
+          }>(
+            `SELECT COUNT(*) AS total_requests,
+                    COUNT(*) FILTER (WHERE error_code IS NULL) AS ok_requests,
+                    COUNT(*) FILTER (WHERE error_code IS NOT NULL) AS error_requests,
+                    COALESCE(SUM(bytes), 0) AS total_bytes
+             FROM "fetch".fetch_logs
+             WHERE caller_name = $1`,
+            [caller.callerName],
+          );
+          const row = res.rows[0];
+          totals = {
+            total_requests: Number(row?.total_requests ?? 0),
+            ok_requests: Number(row?.ok_requests ?? 0),
+            error_requests: Number(row?.error_requests ?? 0),
+            total_bytes: Number(row?.total_bytes ?? 0),
+          };
+        } else {
+          totals = memoryLogTotals.get(caller.callerName) ?? {
+            total_requests: 0,
+            ok_requests: 0,
+            error_requests: 0,
+            total_bytes: 0,
+          };
+        }
+
+        return reply.code(200).send({
+          caller_name: caller.callerName,
+          limits: {
+            requests_per_minute: caller.requestsPerMinute,
+            render_budget_per_day: caller.renderBudgetPerDay,
+            allowed_modes: caller.allowedModes,
+            max_bytes: caller.maxBytes,
+          },
+          current,
+          totals,
+        });
+      } catch (err) {
+        return reply.code(500).send({
+          error: 'render_failed',
+          message: sanitizeErrorMessage(err),
         });
       }
     },

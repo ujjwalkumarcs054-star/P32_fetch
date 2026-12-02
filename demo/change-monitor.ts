@@ -94,6 +94,7 @@ async function main(): Promise<void> {
     shotsMaxBytes: 5 * 1024 * 1024 * 1024,
     domainMinIntervalMs: 50, // Fast local demo interval (real default is 2000ms)
     robotsCacheTtlMs: 86_400_000,
+    metricsToken: null,
   };
 
   const dnsLookup = async (hostname: string) => {

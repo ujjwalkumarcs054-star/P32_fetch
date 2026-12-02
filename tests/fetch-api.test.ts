@@ -82,6 +82,7 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
       shotsMaxBytes: 5 * 1024 * 1024 * 1024,
       domainMinIntervalMs: 1,
       robotsCacheTtlMs: 86_400_000,
+      metricsToken: null,
     };
 
     fixtureServer = http.createServer((req, res) => {
