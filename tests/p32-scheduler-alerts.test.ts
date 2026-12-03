@@ -788,4 +788,173 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
       await db.drop();
     }
   });
+
+  it('tracks index_day for older filed_date rows, keeps first index_day, and sets partial_failure on count mismatch', async () => {
+    const db = await createThrowawayTestDb();
+    const mockSec = new MockAgent();
+    mockSec.disableNetConnect();
+
+    try {
+      const secPool = mockSec.get('https://www.sec.gov');
+      const rateGate = createPgSecRateGate(db.signalsPool, { sleepFn: async () => undefined });
+      const client = new EdgarClient({
+        secUserAgent: 'NamekartResearch/1.0 (ops@synthetic-test.invalid)',
+        rateGate,
+        maxRetries: 0,
+        pauseOnBlockMs: 1,
+        testHooks: {
+          createDispatcher: () => mockSec,
+          sleepFn: async () => undefined,
+        },
+      });
+
+      const oldFiledXml = makeXml('9200001', 'Lagging Coissuer LLC');
+      const regularXml = makeXml('9200002', 'Normal Timely Corp');
+
+      // 1) Older filed_date (2026-10-06) appears inside newer daily index (2026-12-01)
+      const idx20261201 = [
+        IDX_HEADER,
+        'D           Lagging Coissuer LLC                                          9200001     2026-10-06  edgar/data/9200001/0009200001-26-000001.txt',
+        'D           Normal Timely Corp                                            9200002     2026-12-01  edgar/data/9200002/0009200002-26-000001.txt',
+      ].join('\n');
+
+      secPool
+        .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261201.idx', method: 'GET' })
+        .reply(200, idx20261201);
+      secPool
+        .intercept({ path: '/Archives/edgar/data/9200001/000920000126000001/primary_doc.xml', method: 'GET' })
+        .reply(200, oldFiledXml);
+      secPool
+        .intercept({ path: '/Archives/edgar/data/9200002/000920000226000001/primary_doc.xml', method: 'GET' })
+        .reply(200, regularXml);
+
+      const day1Res = await collectDays({
+        pool: db.signalsPool,
+        client,
+        days: ['2026-12-01'],
+      });
+      expect(day1Res.totalFailed).toBe(0);
+      expect(day1Res.days[0]?.insertedNew).toBe(2);
+
+      const row1 = await db.signalsPool.query<{
+        filed_date: string;
+        index_day: string;
+      }>(
+        `SELECT filed_date::text AS filed_date, index_day::text AS index_day
+         FROM "signals".funding_events_public_v
+         WHERE accession_no = '0009200001-26-000001'`,
+      );
+      expect(row1.rows[0]).toEqual({
+        filed_date: '2026-10-06',
+        index_day: '2026-12-01',
+      });
+
+      const run1 = await db.signalsPool.query<{ status: string; error_summary: string | null }>(
+        `SELECT status, error_summary FROM "signals".collector_runs WHERE day = '2026-12-01' ORDER BY id DESC LIMIT 1`,
+      );
+      expect(run1.rows[0]).toEqual({ status: 'ok', error_summary: null });
+
+      const entriesDay1: DailyIndexEntry[] = [
+        {
+          formType: 'D',
+          companyName: 'Lagging Coissuer LLC',
+          cik: '0009200001',
+          dateFiled: '2026-10-06',
+          fileName: 'edgar/data/9200001/0009200001-26-000001.txt',
+          accessionNo: '0009200001-26-000001',
+          directoryUrl: 'https://www.sec.gov/Archives/edgar/data/9200001/000920000126000001/',
+          primaryXmlUrl: 'https://www.sec.gov/Archives/edgar/data/9200001/000920000126000001/primary_doc.xml',
+          indexJsonUrl: 'https://www.sec.gov/Archives/edgar/data/9200001/000920000126000001/index.json',
+        },
+        {
+          formType: 'D',
+          companyName: 'Normal Timely Corp',
+          cik: '0009200002',
+          dateFiled: '2026-12-01',
+          fileName: 'edgar/data/9200002/0009200002-26-000001.txt',
+          accessionNo: '0009200002-26-000001',
+          directoryUrl: 'https://www.sec.gov/Archives/edgar/data/9200002/000920000226000001/',
+          primaryXmlUrl: 'https://www.sec.gov/Archives/edgar/data/9200002/000920000226000001/primary_doc.xml',
+          indexJsonUrl: 'https://www.sec.gov/Archives/edgar/data/9200002/000920000226000001/index.json',
+        },
+      ];
+      const cmpDay1 = await verifyIndexVsDbCounts(db.signalsPool, entriesDay1, ['2026-12-01']);
+      expect(cmpDay1.matched).toBe(true);
+      expect(cmpDay1.indexCount).toBe(2);
+      expect(cmpDay1.dbCount).toBe(2);
+
+      // 2) Duplicate accession in a second daily index (2026-12-02) keeps its first index_day (2026-12-01)
+      const dupXmlDay2 = makeXml('9200003', 'Next Day Startup Inc');
+      const idx20261202 = [
+        IDX_HEADER,
+        'D           Lagging Coissuer LLC                                          9200001     2026-10-06  edgar/data/9200001/0009200001-26-000001.txt',
+        'D           Next Day Startup Inc                                          9200003     2026-12-02  edgar/data/9200003/0009200003-26-000001.txt',
+      ].join('\n');
+
+      secPool
+        .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261202.idx', method: 'GET' })
+        .reply(200, idx20261202);
+      secPool
+        .intercept({ path: '/Archives/edgar/data/9200003/000920000326000001/primary_doc.xml', method: 'GET' })
+        .reply(200, dupXmlDay2);
+
+      const day2Res = await collectDays({
+        pool: db.signalsPool,
+        client,
+        days: ['2026-12-02'],
+      });
+      expect(day2Res.totalFailed).toBe(0);
+      expect(day2Res.days[0]?.skippedExisting).toBe(1);
+      expect(day2Res.days[0]?.insertedNew).toBe(1);
+
+      const stillFirstIndex = await db.signalsPool.query<{ index_day: string }>(
+        `SELECT index_day::text AS index_day FROM "signals".funding_events WHERE accession_no = '0009200001-26-000001'`,
+      );
+      expect(stillFirstIndex.rows[0]?.index_day).toBe('2026-12-01');
+
+      const run2 = await db.signalsPool.query<{ status: string }>(
+        `SELECT status FROM "signals".collector_runs WHERE day = '2026-12-02' ORDER BY id DESC LIMIT 1`,
+      );
+      expect(run2.rows[0]?.status).toBe('ok');
+
+      // 3) Count mismatch with failed = 0 forces status = 'partial_failure' with sanitized error_summary
+      await db.signalsPool.query(
+        `INSERT INTO "signals".funding_events (
+           accession_no, cik, company_name, normalized_name, form_type, filed_date, index_day, round_root_accession, raw_xml, source_url, orphan_amendment
+         ) VALUES (
+           '0009200999-26-000001', '0009200999', 'Unindexed Extra LLC', 'unindexed extra', 'D', '2026-12-03', '2026-12-03', '0009200999-26-000001', '<x/>', 'https://www.sec.gov/Archives/edgar/data/9200999/000920099926000001/primary_doc.xml', false
+         )`,
+      );
+      const day3Xml = makeXml('9200004', 'Indexed Day Three Inc');
+      const idx20261203 = [
+        IDX_HEADER,
+        'D           Indexed Day Three Inc                                         9200004     2026-12-03  edgar/data/9200004/0009200004-26-000001.txt',
+      ].join('\n');
+      secPool
+        .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261203.idx', method: 'GET' })
+        .reply(200, idx20261203);
+      secPool
+        .intercept({ path: '/Archives/edgar/data/9200004/000920000426000001/primary_doc.xml', method: 'GET' })
+        .reply(200, day3Xml);
+
+      const day3Res = await collectDays({
+        pool: db.signalsPool,
+        client,
+        days: ['2026-12-03'],
+      });
+      expect(day3Res.totalFailed).toBe(0);
+
+      const run3 = await db.signalsPool.query<{ status: string; error_summary: string | null }>(
+        `SELECT status, error_summary FROM "signals".collector_runs WHERE day = '2026-12-03' ORDER BY id DESC LIMIT 1`,
+      );
+      expect(run3.rows[0]?.status).toBe('partial_failure');
+      expect(run3.rows[0]?.error_summary).toContain('index-vs-DB count mismatch');
+      expect(run3.rows[0]?.error_summary).not.toContain('postgres://');
+
+      await client.close();
+    } finally {
+      await mockSec.close();
+      await db.drop();
+    }
+  });
 });

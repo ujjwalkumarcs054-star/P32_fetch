@@ -65,8 +65,10 @@ export interface IndexDbComparison {
   indexCount: number;
   dbCount: number;
   permanentFailureCount: number;
+  otherIndexDayCount?: number;
   missingAccessions: string[];
   permanentFailureAccessions: string[];
+  otherIndexDayAccessions?: string[];
   extraDbAccessions: string[];
 }
 
@@ -307,9 +309,9 @@ function classifyFailureType(err: unknown): string {
 }
 
 /**
- * Verifies Postgres signals.funding_events row counts against expected daily index counts,
- * reporting permanently failed accessions (3+ failed attempts) separately so they do not
- * create recurring false mismatches.
+ * Verifies Postgres signals.funding_events row counts against expected daily index counts
+ * matching strictly by index_day (never filed_date), reporting permanently failed accessions
+ * and accessions already stored under an earlier index_day separately.
  */
 export async function verifyIndexVsDbCounts(
   pool: Pool,
@@ -321,7 +323,7 @@ export async function verifyIndexVsDbCounts(
     `SELECT accession_no
      FROM "signals".funding_events
      WHERE NOT orphan_amendment
-       AND filed_date = ANY($1::date[])`,
+       AND index_day = ANY($1::date[])`,
     [coveredDays],
   );
 
@@ -329,18 +331,38 @@ export async function verifyIndexVsDbCounts(
   const rawMissing = [...expectedSet].filter((acc) => !dbSet.has(acc));
   const permSet = await getPermanentFailureSet(pool, rawMissing);
   const permanentFailureAccessions = rawMissing.filter((acc) => permSet.has(acc));
-  const missingAccessions = rawMissing.filter((acc) => !permSet.has(acc));
+  const nonPermMissing = rawMissing.filter((acc) => !permSet.has(acc));
+
+  let priorIndexSet = new Set<string>();
+  if (nonPermMissing.length > 0) {
+    const priorRes = await pool.query<{ accession_no: string }>(
+      `SELECT accession_no
+       FROM "signals".funding_events
+       WHERE NOT orphan_amendment
+         AND index_day IS NOT NULL
+         AND accession_no = ANY($1::text[])`,
+      [nonPermMissing],
+    );
+    priorIndexSet = new Set(priorRes.rows.map((r) => r.accession_no));
+  }
+
+  const otherIndexDayAccessions = nonPermMissing.filter((acc) => priorIndexSet.has(acc));
+  const missingAccessions = nonPermMissing.filter((acc) => !priorIndexSet.has(acc));
   const extraDbAccessions = [...dbSet].filter((acc) => !expectedSet.has(acc));
 
   return {
     matched:
       missingAccessions.length === 0 &&
-      expectedSet.size === dbSet.size + permanentFailureAccessions.length,
+      extraDbAccessions.length === 0 &&
+      expectedSet.size ===
+        dbSet.size + permanentFailureAccessions.length + otherIndexDayAccessions.length,
     indexCount: expectedSet.size,
     dbCount: dbSet.size,
     permanentFailureCount: permanentFailureAccessions.length,
+    otherIndexDayCount: otherIndexDayAccessions.length,
     missingAccessions,
     permanentFailureAccessions,
+    otherIndexDayAccessions,
     extraDbAccessions,
   };
 }
@@ -371,6 +393,7 @@ async function processSingleFiling(deps: {
     const dedupeRes = await storeParsedFormD(deps.pool, {
       accessionNo: deps.entry.accessionNo,
       filedDate: deps.entry.dateFiled || deps.day,
+      indexDay: deps.day,
       rawXml: xmlRes.rawXml,
       sourceUrl: xmlRes.url,
       parsed: parsedForm,
@@ -650,21 +673,36 @@ export async function collectDays(deps: {
         };
       }
 
+      const countCheck = await verifyIndexVsDbCounts(deps.pool, orderedEntries, [day]);
+      const countMismatch = !countCheck.matched;
+      const runStatus = failed > 0 || countMismatch ? 'partial_failure' : 'ok';
+      const summaryParts: string[] = [];
+      if (failed > 0) {
+        summaryParts.push(`${failed} filing(s) failed fetch or parse`);
+      }
+      if (countMismatch) {
+        summaryParts.push(
+          `index-vs-DB count mismatch (index=${countCheck.indexCount}, db=${countCheck.dbCount}, missing=${countCheck.missingAccessions.length}, extra=${countCheck.extraDbAccessions.length}, permFail=${countCheck.permanentFailureCount})`,
+        );
+      }
+
       await recordCollectorRun(deps.pool, {
         day,
         runType: 'daily',
-        status: failed > 0 ? 'partial_failure' : 'ok',
+        status: runStatus,
         rowsByType: {
           D: dCount,
           'D/A': daCount,
           skipped_existing: skippedExisting,
           skipped_permanent_failure: skippedPermanentFailure,
+          index_matched: countCheck.matched,
+          count_mismatch: countMismatch,
         },
         fetched,
         parsed,
         failed,
         durationMs,
-        errorSummary: failed > 0 ? `${failed} filing(s) failed fetch or parse` : null,
+        errorSummary: summaryParts.length > 0 ? sanitizeErrorMessage(summaryParts.join('; ')) : null,
       });
 
       dayReports.push({

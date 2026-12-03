@@ -4,6 +4,8 @@ import type { ParsedFormD } from './parser.js';
 export interface FilingIngestInput {
   accessionNo: string;
   filedDate: string;
+  /** Daily index date where the filing was discovered (first index_day preserved if seen again). */
+  indexDay?: string;
   rawXml: string;
   sourceUrl: string;
   parsed: ParsedFormD;
@@ -130,12 +132,13 @@ export async function storeParsedFormD(
     await client.query('BEGIN');
 
     const { parsed } = input;
+    const effectiveIndexDay = input.indexDay ?? input.filedDate;
     const isAmendmentRow = parsed.formType === 'D/A' || parsed.isAmendment;
 
     if (!isAmendmentRow) {
       const upsertRes = await client.query<{ id: number; inserted_fresh: boolean }>(
         `INSERT INTO "signals".funding_events (
-           accession_no, form_type, filed_date, cik, company_name, normalized_name,
+           accession_no, form_type, filed_date, index_day, cik, company_name, normalized_name,
            entity_type, jurisdiction_inc, year_inc, hq_city, hq_state_or_country,
            industry_group, is_fund, looks_like_vehicle, revenue_range, exemptions,
            date_first_sale, offering_amount, offering_indefinite, amount_sold,
@@ -143,7 +146,7 @@ export async function storeParsedFormD(
            orphan_amendment, deleted_in_sec_index, deleted_detected_at, raw_xml, source_url
          )
          VALUES (
-           $1, 'D', $2::date, $3, $4, $5,
+           $1, 'D', $2::date, $23::date, $3, $4, $5,
            $6, $7, $8, $9, $10,
            $11, $12, $13, $14, $15::text[],
            $16::date, $17, $18, $19,
@@ -152,6 +155,7 @@ export async function storeParsedFormD(
          )
          ON CONFLICT (accession_no) DO UPDATE SET
            filed_date = EXCLUDED.filed_date,
+           index_day = COALESCE("signals".funding_events.index_day, EXCLUDED.index_day),
            cik = EXCLUDED.cik,
            company_name = EXCLUDED.company_name,
            normalized_name = EXCLUDED.normalized_name,
@@ -200,6 +204,7 @@ export async function storeParsedFormD(
           parsed.investorCount,
           input.rawXml,
           input.sourceUrl,
+          effectiveIndexDay,
         ],
       );
 
@@ -241,7 +246,7 @@ export async function storeParsedFormD(
     const rootInfo = await resolveRoundRootForAmendment(client, input);
     const insRes = await client.query<{ id: number }>(
       `INSERT INTO "signals".funding_events (
-         accession_no, form_type, filed_date, cik, company_name, normalized_name,
+         accession_no, form_type, filed_date, index_day, cik, company_name, normalized_name,
          entity_type, jurisdiction_inc, year_inc, hq_city, hq_state_or_country,
          industry_group, is_fund, looks_like_vehicle, revenue_range, exemptions,
          date_first_sale, offering_amount, offering_indefinite, amount_sold,
@@ -249,7 +254,7 @@ export async function storeParsedFormD(
          orphan_amendment, deleted_in_sec_index, deleted_detected_at, raw_xml, source_url
        )
        VALUES (
-         $1, 'D/A', $2::date, $3, $4, $5,
+         $1, 'D/A', $2::date, $26::date, $3, $4, $5,
          $6, $7, $8, $9, $10,
          $11, $12, $13, $14, $15::text[],
          $16::date, $17, $18, $19,
@@ -284,6 +289,7 @@ export async function storeParsedFormD(
         rootInfo.isOrphanSelf,
         input.rawXml,
         input.sourceUrl,
+        effectiveIndexDay,
       ],
     );
 

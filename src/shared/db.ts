@@ -242,7 +242,7 @@ export function createPool(connectionString: string): Pool {
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '008_collector_permanent_failures.sql';
+export const LATEST_SCHEMA_MIGRATION = '009_signals_index_day.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,
