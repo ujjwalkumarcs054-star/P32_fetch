@@ -194,6 +194,7 @@ export async function selectPrecisionSample(
      FROM "signals".funding_events_public_v
      WHERE form_type = 'D'
        AND NOT is_fund
+       AND NOT looks_like_vehicle
        AND NOT orphan_amendment
        AND NOT deleted_in_sec_index
        AND industry_group = ANY($1::text[])

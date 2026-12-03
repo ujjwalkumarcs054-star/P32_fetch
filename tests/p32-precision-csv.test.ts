@@ -90,16 +90,18 @@ describe('Phase 9: Precision Sample Exporter & Scorer', { timeout: 90_000 }, () 
         }
       }
 
-      // Out-of-scope rows that MUST NEVER appear in the sample
+      // Out-of-scope rows that MUST NEVER appear in the sample (fund, orphan, deleted, looks_like_vehicle)
       await db.signalsPool.query(
         `INSERT INTO "signals".funding_events (
            accession_no, form_type, filed_date, cik, company_name, normalized_name,
-           industry_group, is_fund, orphan_amendment, deleted_in_sec_index,
+           industry_group, is_fund, looks_like_vehicle, orphan_amendment, deleted_in_sec_index,
            round_root_accession, source_url, raw_xml
          ) VALUES
-           ('0000999001-26-000001', 'D', '2026-10-08', '0000999001', 'Alpha Venture Fund LP', 'alpha venture fund', 'Pooled Investment Fund', true, false, false, '0000999001-26-000001', 'https://www.sec.gov/1.xml', '<xml/>'),
-           ('0000999002-26-000001', 'D/A', '2026-10-08', '0000999002', 'Orphan Tech Inc', 'orphan tech', 'Technology', false, true, false, '0000999002-26-000000', 'https://www.sec.gov/2.xml', '<xml/>'),
-           ('0000999003-26-000001', 'D', '2026-10-08', '0000999003', 'Deleted Tech Inc', 'deleted tech', 'Technology', false, false, true, '0000999003-26-000001', 'https://www.sec.gov/3.xml', '<xml/>')`,
+           ('0000999001-26-000001', 'D', '2026-10-08', '0000999001', 'Alpha Venture Fund LP', 'alpha venture fund', 'Pooled Investment Fund', true, false, false, false, '0000999001-26-000001', 'https://www.sec.gov/1.xml', '<xml/>'),
+           ('0000999002-26-000001', 'D/A', '2026-10-08', '0000999002', 'Orphan Tech Inc', 'orphan tech', 'Technology', false, false, true, false, '0000999002-26-000000', 'https://www.sec.gov/2.xml', '<xml/>'),
+           ('0000999003-26-000001', 'D', '2026-10-08', '0000999003', 'Deleted Tech Inc', 'deleted tech', 'Technology', false, false, false, true, '0000999003-26-000001', 'https://www.sec.gov/3.xml', '<xml/>'),
+           ('0000999004-26-000001', 'D', '2026-10-08', '0000999004', 'Vehicle REIT Tech Trust', 'vehicle reit tech trust', 'REITs', false, true, false, false, '0000999004-26-000001', 'https://www.sec.gov/4.xml', '<xml/>'),
+           ('0000999005-26-000001', 'D', '2026-10-08', '0000999005', 'Beta Tech Vehicle Fund III LP', 'beta tech fund iii', 'Technology', false, true, false, false, '0000999005-26-000001', 'https://www.sec.gov/5.xml', '<xml/>')`,
       );
 
       // Query through signalsRoPool to verify read-only view privileges include 006 column
