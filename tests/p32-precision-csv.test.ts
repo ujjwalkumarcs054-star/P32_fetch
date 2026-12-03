@@ -250,4 +250,59 @@ describe('Phase 9: Precision Sample Exporter & Scorer', { timeout: 90_000 }, () 
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('matches rows by accession_no and tolerates Excel UTF-8 BOM, CRLF, reformatted dates, unpadded CIKs, and stripped apostrophe prefixes via CLI', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'p32-precision-excel-'));
+    try {
+      // Simulate Excel re-saving the exported CSV:
+      // - UTF-8 BOM (\uFEFF) and \r\n line endings
+      // - Reordered rows & columns keyed by header name + accession_no
+      // - Reformatted filed_date (12/1/2026, 27-Nov-26)
+      // - Stripped leading zeros from numeric CIK (840715, 2015593)
+      // - Stripped leading apostrophe prefix on previously escaped formula-like company_name
+      // - Trailing all-blank Excel comma row (,,,,,,,,,,,,,)
+      const excelCsv =
+        '\uFEFF' +
+        [
+          PRECISION_CSV_HEADERS.join(','),
+          '0002015593-26-000004,12/1/2026,2015593,"BioDynamik, Inc.",Biotechnology,LAKE FOREST,CA,biodynamik.com,verified,name_candidate,hq_city|hq_state,,correct,reordered verified row',
+          '0000840715-26-000001,11/27/2026,840715,"=HYPERLINK(""https://example.invalid"",""CLEARONE INC"")",Other Technology,WEST JORDAN,UT,clearone.com,verified,name_candidate,hq_state,,correct,stripped apostrophe + unpadded CIK',
+          '0002128177-26-000002,27-Nov-26,2128177,"Platform Golf, Ltd.",Other Technology,NEEDHAM,MA,platformgolf.com,guess,name_candidate_placeholder,,,wrong,placeholder miss',
+          '0002139191-26-000004,12/1/2026,2139191,Batou XYZ Inc,Other Technology,BARCELONA,U3,,none,,,,no_domain_exists,',
+          ',,,,,,,,,,,,,',
+        ].join('\r\n') +
+        '\r\n';
+
+      const excelPath = path.join(tmpDir, 'excel-resaved.csv');
+      await fs.writeFile(excelPath, excelCsv, 'utf8');
+
+      const cliRes = await execFileAsync(
+        'npx',
+        ['tsx', 'scripts/score-precision-sample.ts', '--file', excelPath, '--json'],
+        {
+          shell: process.platform === 'win32',
+          timeout: 15_000,
+        },
+      );
+      const parsed = JSON.parse(cliRes.stdout) as {
+        totalRows: number;
+        predictedCount: number;
+        verified: { count: number; correct: number; precision: number | null };
+        guess: { count: number; wrong: number; precision: number | null };
+        none: { count: number; correctOrNoDomain: number };
+        verifiedOnlyHqState: { count: number; correct: number; precision: number | null };
+        guessFromPlaceholder: { count: number; wrong: number; precision: number | null };
+      };
+
+      expect(parsed.totalRows).toBe(4);
+      expect(parsed.predictedCount).toBe(3);
+      expect(parsed.verified).toMatchObject({ count: 2, correct: 2, precision: 1 });
+      expect(parsed.guess).toMatchObject({ count: 1, wrong: 1, precision: 0 });
+      expect(parsed.none).toMatchObject({ count: 1, correctOrNoDomain: 1 });
+      expect(parsed.verifiedOnlyHqState).toMatchObject({ count: 1, correct: 1, precision: 1 });
+      expect(parsed.guessFromPlaceholder).toMatchObject({ count: 1, wrong: 1, precision: 0 });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

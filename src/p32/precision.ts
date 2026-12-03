@@ -314,13 +314,13 @@ export function parseCsvRecords(csvText: string): string[][] {
     records.push(row);
   }
 
-  return records.filter((r) => !(r.length === 1 && r[0] === ''));
+  return records.filter((r) => !r.every((cell) => cell.trim() === ''));
 }
 
 function parseSignalsCell(raw: string): string[] {
   return raw
     .split(/[|;,]/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 }
 
@@ -405,7 +405,11 @@ export function scorePrecisionSampleCsv(csvText: string): PrecisionScoreReport {
     const get = (col: (typeof PRECISION_CSV_HEADERS)[number]): string =>
       (rec[colIdx.get(col)!] ?? '').trim();
 
-    const accessionNo = get('accession_no') || `(row ${rowNumber})`;
+    const rawAccessionNo = get('accession_no');
+    if (!rawAccessionNo) {
+      throw new PrecisionScoringError(`CSV row ${rowNumber} is missing accession_no`);
+    }
+    const accessionNo = rawAccessionNo;
     const rawLabel = get('human_label').toLowerCase();
 
     if (!rawLabel) {
