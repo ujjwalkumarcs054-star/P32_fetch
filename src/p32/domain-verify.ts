@@ -175,10 +175,46 @@ export interface VerifyDomainsOptions {
   pool: Pool;
   fetchBaseUrl: string;
   fetchToken: string;
+  /** Live operator BOT_INFO_URL from config (must be set and must not contain example.com). */
+  botInfoUrl?: string | null;
   edgarClient?: EdgarClient;
   maxFetchCallsPerRun?: number;
   limitIssuers?: number;
   testHooks?: DomainVerifyTestHooks;
+}
+
+/**
+ * Safety guard: refuses to run domain verification when BOT_INFO_URL is unset, empty,
+ * invalid, or still points to placeholder domain example.com.
+ */
+export function assertValidBotInfoUrlForDomainVerify(
+  botInfoUrl: string | null | undefined,
+): string {
+  const trimmed = botInfoUrl?.trim() ?? '';
+  if (!trimmed) {
+    throw new Error(
+      'Refusing domain verification: BOT_INFO_URL is unset or empty. Set a real non-example.com BOT_INFO_URL in .env before making live website requests.',
+    );
+  }
+  if (trimmed.toLowerCase().includes('example.com')) {
+    throw new Error(
+      'Refusing domain verification: BOT_INFO_URL contains placeholder domain example.com. Set a real non-example.com BOT_INFO_URL in .env before making live website requests.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      'Refusing domain verification: BOT_INFO_URL is not a valid http/https URL.',
+    );
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error(
+      'Refusing domain verification: BOT_INFO_URL must use http:// or https:// with a valid hostname.',
+    );
+  }
+  return parsed.toString();
 }
 
 export type DomainSource =
@@ -588,6 +624,7 @@ async function persistDomainResult(
 export async function verifyCompanyDomains(
   opts: VerifyDomainsOptions,
 ): Promise<VerifyDomainsReport> {
+  assertValidBotInfoUrlForDomainVerify(opts.botInfoUrl);
   const maxFetchCallsPerRun = opts.maxFetchCallsPerRun ?? DEFAULT_MAX_FETCH_CALLS_PER_RUN;
   const limitIssuers = opts.limitIssuers ?? 100;
   const dnsLookup = opts.testHooks?.dnsLookup ?? defaultDnsResolves;

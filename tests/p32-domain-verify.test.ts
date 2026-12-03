@@ -1,8 +1,9 @@
 import type { AddressInfo } from 'node:net';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
-import type { AppConfig } from '../src/config.js';
+import { type AppConfig, loadConfig } from '../src/config.js';
 import {
+  assertValidBotInfoUrlForDomainVerify,
   DEFAULT_MAX_FETCH_CALLS_PER_RUN,
   evaluatePageVerification,
   generateCompanyDomainCandidates,
@@ -216,8 +217,8 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       logLevel: 'silent',
       databaseUrl: db.fetchUrl,
       signalsRoDatabaseUrl: db.signalsRoUrl,
-      botInfoUrl: 'https://example.com/bot',
-      userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
+      botInfoUrl: 'https://bot.namekart-test.invalid/bot',
+      userAgent: 'NamekartFetch/1.0 (+https://bot.namekart-test.invalid/bot)',
       defaultTimeoutMs: 5000,
       renderDefaultTimeoutMs: 20000,
       maxTimeoutMs: 30000,
@@ -368,6 +369,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
         edgarClient,
         fetchBaseUrl,
         fetchToken: p32FetchToken,
+        botInfoUrl: config.botInfoUrl,
         maxFetchCallsPerRun: 6, // 1 + 1 + 1 + 2 + 1 = 6 calls; leaves 0000100006 skippedDueToFetchCap
         testHooks: {
           dnsLookup: async (hostname) => {
@@ -576,6 +578,69 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       });
       expect(withoutName.confidence).toBe('none');
       expect(withoutName.isPlaceholder).toBe(true);
+    }
+  });
+
+  it('refuses to make any live website request when BOT_INFO_URL is unset or contains example.com', async () => {
+    // 1. Direct validator checks
+    expect(() => assertValidBotInfoUrlForDomainVerify(undefined)).toThrowError(/BOT_INFO_URL is unset or empty/i);
+    expect(() => assertValidBotInfoUrlForDomainVerify('')).toThrowError(/BOT_INFO_URL is unset or empty/i);
+    expect(() => assertValidBotInfoUrlForDomainVerify('   ')).toThrowError(/BOT_INFO_URL is unset or empty/i);
+    expect(() => assertValidBotInfoUrlForDomainVerify('https://example.com/bot')).toThrowError(/example\.com/i);
+    expect(() => assertValidBotInfoUrlForDomainVerify('HTTP://SUB.EXAMPLE.COM/info')).toThrowError(/example\.com/i);
+    expect(() => assertValidBotInfoUrlForDomainVerify('not-a-valid-url')).toThrowError(/valid http\/https URL/i);
+    expect(assertValidBotInfoUrlForDomainVerify('https://bot.namekart-research.invalid/info')).toBe(
+      'https://bot.namekart-research.invalid/info',
+    );
+
+    // 2. When BOT_INFO_URL is omitted in env, loadConfig() defaults to https://example.com/bot
+    const unsetEnvCfg = loadConfig({
+      DATABASE_URL: 'postgres://fetch_app:pw@127.0.0.1:5432/fetch_service',
+    });
+    expect(unsetEnvCfg.botInfoUrl).toBe('https://example.com/bot');
+
+    // 3. verifyCompanyDomains refuses immediately BEFORE touching DB, DNS, or POST /v1/fetch
+    let dbQueryCalls = 0;
+    let dnsCalls = 0;
+    const mockFetchAgent = new MockAgent();
+    mockFetchAgent.disableNetConnect();
+
+    const countingPool = {
+      async query() {
+        dbQueryCalls += 1;
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as Parameters<typeof verifyCompanyDomains>[0]['pool'];
+
+    try {
+      for (const badBotInfoUrl of [
+        undefined,
+        '',
+        '   ',
+        unsetEnvCfg.botInfoUrl,
+        'https://bot.example.com/crawler',
+      ]) {
+        await expect(
+          verifyCompanyDomains({
+            pool: countingPool,
+            fetchBaseUrl: 'http://127.0.0.1:3000',
+            fetchToken: 'unused-token',
+            ...(badBotInfoUrl !== undefined ? { botInfoUrl: badBotInfoUrl } : {}),
+            testHooks: {
+              fetchDispatcher: mockFetchAgent,
+              dnsLookup: async () => {
+                dnsCalls += 1;
+                return true;
+              },
+            },
+          }),
+        ).rejects.toThrowError(/Refusing domain verification: BOT_INFO_URL/i);
+      }
+
+      expect(dbQueryCalls).toBe(0);
+      expect(dnsCalls).toBe(0);
+    } finally {
+      await mockFetchAgent.close();
     }
   });
 });
