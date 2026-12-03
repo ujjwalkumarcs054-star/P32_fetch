@@ -386,6 +386,15 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       expect(report.guessCount).toBe(1);
       expect(report.noneCount).toBe(2);
       expect(report.fetchCallsUsed).toBe(6);
+      expect(report.secRequestsUsed).toBe(5);
+      expect(report.robotsBlockedCount).toBe(1);
+      expect(report.parkedOrForSaleCount).toBe(1);
+      expect(report.placeholderCount).toBe(0);
+      expect(report.verifiedBySignal).toEqual({
+        sec_submissions: 1,
+        hq_city: 1,
+        hq_state: 1,
+      });
       expect(report.skippedDueToFetchCap).toEqual(['0000100006-26-000001']);
 
       // Verify exact DB state including NULL domain for 'none', untouched 'manual' row, and corroborating signals

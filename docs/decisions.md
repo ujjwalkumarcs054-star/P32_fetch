@@ -152,6 +152,7 @@ Per Section 0 rule 11, open decisions in Section 8 are not decided here; tempora
 - **Fetch path, mode, token & caps:**
   - Every candidate website fetch goes strictly through `POST /v1/fetch` with `mode: "static"` (no render fallback in Phase 8) using a dedicated `'p32'` caller token (`allowed_modes: ['static']`, created via `scripts/create-token.ts`).
   - **Safety guard (`BOT_INFO_URL`):** `verifyCompanyDomains` (`assertValidBotInfoUrlForDomainVerify`) refuses to run or make any live website request whenever `BOT_INFO_URL` is unset, invalid, or contains placeholder `example.com`.
+  - **Temporary `BOT_INFO_URL` note:** For initial Phase 10 verification, `BOT_INFO_URL` points to `https://ujjwalkumarcs054-star.github.io/namekart-bot/` (`NamekartFetch/1.0 (+https://ujjwalkumarcs054-star.github.io/namekart-bot/)`), which uses a temporary personal GitHub Pages URL and personal contact email; it **must move to a company domain and company email before production**.
   - Candidate domains are derived strictly from company names (`normalized_name` -> at most **4** candidates: `.com`, `.ai`, `.io`, `.co`). **Related-person names are never used.**
   - Default cap of `50` `POST /v1/fetch` calls per run (`maxFetchCallsPerRun`); companies beyond the cap are recorded in `skippedDueToFetchCap`.
   - Code-only DNS pre-filter hook (`dnsLookup` in `DomainVerifyTestHooks`) is never read from env or config.

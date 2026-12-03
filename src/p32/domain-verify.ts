@@ -179,6 +179,7 @@ export interface VerifyDomainsOptions {
   botInfoUrl?: string | null;
   edgarClient?: EdgarClient;
   maxFetchCallsPerRun?: number;
+  maxSecRequestsPerRun?: number;
   limitIssuers?: number;
   testHooks?: DomainVerifyTestHooks;
 }
@@ -237,8 +238,15 @@ export interface VerifyDomainsReport {
   verifiedCount: number;
   guessCount: number;
   noneCount: number;
+  secRequestsUsed: number;
+  maxSecRequestsPerRun: number;
   fetchCallsUsed: number;
   maxFetchCallsPerRun: number;
+  robotsBlockedCount: number;
+  parkedOrForSaleCount: number;
+  placeholderCount: number;
+  verifiedBySignal: Record<string, number>;
+  skippedDueToSecCap: string[];
   skippedDueToFetchCap: string[];
   outcomes: IssuerVerificationOutcome[];
 }
@@ -371,13 +379,20 @@ export function evaluatePageVerification(params: {
 }): {
   confidence: 'none' | 'guess' | 'verified';
   isPlaceholder: boolean;
+  isParkedOrForSale: boolean;
+  isRobotsBlocked: boolean;
   corroboratingSignals: string[];
   reason: string;
 } {
   if (!params.page.ok || params.page.httpStatus !== 200 || (params.page.upstreamStatus ?? 200) !== 200) {
+    const errLower = (params.page.error ?? '').toLowerCase();
+    const isRobotsBlocked =
+      errLower === 'robots_disallowed' || errLower.includes('robots');
     return {
       confidence: 'none',
       isPlaceholder: false,
+      isParkedOrForSale: false,
+      isRobotsBlocked,
       corroboratingSignals: [],
       reason:
         params.page.error ??
@@ -395,6 +410,8 @@ export function evaluatePageVerification(params: {
     return {
       confidence: 'none',
       isPlaceholder: false,
+      isParkedOrForSale: true,
+      isRobotsBlocked: false,
       corroboratingSignals: [],
       reason: parkedCheck.reason ?? 'parked/for-sale page',
     };
@@ -412,6 +429,8 @@ export function evaluatePageVerification(params: {
       return {
         confidence: 'guess',
         isPlaceholder: true,
+        isParkedOrForSale: false,
+        isRobotsBlocked: false,
         corroboratingSignals: [],
         reason: `${parkedCheck.reason}; company name matched on placeholder page`,
       };
@@ -419,6 +438,8 @@ export function evaluatePageVerification(params: {
     return {
       confidence: 'none',
       isPlaceholder: true,
+      isParkedOrForSale: false,
+      isRobotsBlocked: false,
       corroboratingSignals: [],
       reason: `${parkedCheck.reason}; page did not match company name`,
     };
@@ -428,6 +449,8 @@ export function evaluatePageVerification(params: {
     return {
       confidence: 'verified',
       isPlaceholder: false,
+      isParkedOrForSale: false,
+      isRobotsBlocked: false,
       corroboratingSignals: ['sec_submissions'],
       reason: 'reachable non-parked SEC submissions website',
     };
@@ -437,6 +460,8 @@ export function evaluatePageVerification(params: {
     return {
       confidence: 'none',
       isPlaceholder: false,
+      isParkedOrForSale: false,
+      isRobotsBlocked: false,
       corroboratingSignals: [],
       reason: 'page did not match company name',
     };
@@ -478,6 +503,8 @@ export function evaluatePageVerification(params: {
     return {
       confidence: 'verified',
       isPlaceholder: false,
+      isParkedOrForSale: false,
+      isRobotsBlocked: false,
       corroboratingSignals: signals,
       reason: `company name matched with corroborating signal(s): ${signals.join(', ')}`,
     };
@@ -486,6 +513,8 @@ export function evaluatePageVerification(params: {
   return {
     confidence: 'guess',
     isPlaceholder: false,
+    isParkedOrForSale: false,
+    isRobotsBlocked: false,
     corroboratingSignals: [],
     reason: 'company name matched without corroborating signal',
   };
@@ -626,6 +655,7 @@ export async function verifyCompanyDomains(
 ): Promise<VerifyDomainsReport> {
   assertValidBotInfoUrlForDomainVerify(opts.botInfoUrl);
   const maxFetchCallsPerRun = opts.maxFetchCallsPerRun ?? DEFAULT_MAX_FETCH_CALLS_PER_RUN;
+  const maxSecRequestsPerRun = opts.maxSecRequestsPerRun ?? 45;
   const limitIssuers = opts.limitIssuers ?? 100;
   const dnsLookup = opts.testHooks?.dnsLookup ?? defaultDnsResolves;
 
@@ -636,6 +666,7 @@ export async function verifyCompanyDomains(
      FROM "signals".funding_events
      WHERE form_type = 'D'
        AND NOT is_fund
+       AND NOT looks_like_vehicle
        AND NOT orphan_amendment
        AND NOT deleted_in_sec_index
        AND COALESCE(domain_source, '') <> 'manual'
@@ -646,15 +677,26 @@ export async function verifyCompanyDomains(
     [[...TECH_INDUSTRY_GROUPS], limitIssuers],
   );
 
+  let secRequestsUsed = 0;
   let fetchCallsUsed = 0;
   let verifiedCount = 0;
   let guessCount = 0;
   let noneCount = 0;
+  let robotsBlockedCount = 0;
+  let parkedOrForSaleCount = 0;
+  let placeholderCount = 0;
+  const verifiedBySignal: Record<string, number> = {};
+  const skippedDueToSecCap: string[] = [];
   const skippedDueToFetchCap: string[] = [];
   const outcomes: IssuerVerificationOutcome[] = [];
 
   for (const issuer of issuersRes.rows) {
     if (issuer.domain_source === 'manual') {
+      continue;
+    }
+
+    if (opts.edgarClient && secRequestsUsed >= maxSecRequestsPerRun) {
+      skippedDueToSecCap.push(issuer.accession_no);
       continue;
     }
 
@@ -667,6 +709,9 @@ export async function verifyCompanyDomains(
     let bestGuess: IssuerVerificationOutcome | null = null;
 
     // 1. Check SEC submissions.json website/investorWebsite
+    if (opts.edgarClient) {
+      secRequestsUsed += 1;
+    }
     const secWebsiteDomain = await fetchSecSubmissionWebsite(opts.edgarClient, issuer.cik);
     if (secWebsiteDomain) {
       if (fetchCallsUsed >= maxFetchCallsPerRun) {
@@ -681,6 +726,10 @@ export async function verifyCompanyDomains(
         ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
       });
       const evalRes = evaluatePageVerification({ issuer, page, source: 'sec_submissions' });
+      if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
+      if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
+      if (evalRes.isPlaceholder) placeholderCount += 1;
+
       if (evalRes.confidence === 'verified') {
         decided = {
           accessionNo: issuer.accession_no,
@@ -725,6 +774,9 @@ export async function verifyCompanyDomains(
           ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
         });
         const evalRes = evaluatePageVerification({ issuer, page, source: 'name_candidate' });
+        if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
+        if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
+        if (evalRes.isPlaceholder) placeholderCount += 1;
 
         if (evalRes.confidence === 'verified') {
           decided = {
@@ -777,9 +829,16 @@ export async function verifyCompanyDomains(
       corroboratingSignals: decided.corroboratingSignals,
     });
 
-    if (decided.confidence === 'verified') verifiedCount += 1;
-    else if (decided.confidence === 'guess') guessCount += 1;
-    else noneCount += 1;
+    if (decided.confidence === 'verified') {
+      verifiedCount += 1;
+      for (const sig of decided.corroboratingSignals) {
+        verifiedBySignal[sig] = (verifiedBySignal[sig] ?? 0) + 1;
+      }
+    } else if (decided.confidence === 'guess') {
+      guessCount += 1;
+    } else {
+      noneCount += 1;
+    }
 
     outcomes.push(decided);
   }
@@ -789,8 +848,15 @@ export async function verifyCompanyDomains(
     verifiedCount,
     guessCount,
     noneCount,
+    secRequestsUsed,
+    maxSecRequestsPerRun,
     fetchCallsUsed,
     maxFetchCallsPerRun,
+    robotsBlockedCount,
+    parkedOrForSaleCount,
+    placeholderCount,
+    verifiedBySignal,
+    skippedDueToSecCap,
     skippedDueToFetchCap,
     outcomes,
   };

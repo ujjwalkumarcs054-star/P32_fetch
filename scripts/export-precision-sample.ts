@@ -1,9 +1,20 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import { formatPrecisionSampleCsv, selectPrecisionSample } from '../src/p32/precision.js';
 import { createPool, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
+
+function replaceDbHostForHostRunner(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.hostname === 'postgres' && !fsSync.existsSync('/.dockerenv')) {
+    parsed.hostname = '127.0.0.1';
+    parsed.port = '15432';
+  }
+  return parsed.toString();
+}
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -20,14 +31,16 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig();
-  const signalsConn = config.signalsRoDatabaseUrl ?? config.signalsDatabaseUrl;
-  if (!signalsConn) {
+  const rawSignalsConn = config.signalsRoDatabaseUrl ?? config.signalsDatabaseUrl;
+  if (!rawSignalsConn) {
     throw new Error(
       'SIGNALS_RO_DATABASE_URL or SIGNALS_DATABASE_URL environment variable is required',
     );
   }
+  const fetchDbUrl = replaceDbHostForHostRunner(config.databaseUrl);
+  const signalsConn = replaceDbHostForHostRunner(rawSignalsConn);
 
-  const fetchPool = createPool(config.databaseUrl);
+  const fetchPool = createPool(fetchDbUrl);
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
@@ -43,6 +56,10 @@ async function main(): Promise<void> {
     const csv = formatPrecisionSampleCsv(sample.rows);
 
     if (values.out) {
+      const outDir = path.dirname(values.out);
+      if (outDir && outDir !== '.') {
+        await fs.mkdir(outDir, { recursive: true });
+      }
       await fs.writeFile(values.out, csv, 'utf8');
       console.log(
         `Seed: ${sample.seed} (sampled ${sample.rows.length} of ${sample.totalEligible} eligible issuers -> ${values.out})`,
