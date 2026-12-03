@@ -8,7 +8,7 @@ import {
   type DailyIndexEntry,
   type EdgarClient,
 } from './edgar-client.js';
-import { parseFormDXml } from './parser.js';
+import { FormDParseError, parseFormDXml } from './parser.js';
 
 export const COLLECTOR_ADVISORY_LOCK_ID = 70320002;
 export const WEEKLY_MAX_DELETE_RATIO = 0.05; // Abort if > 5% of in-window filings would be flagged
@@ -57,6 +57,7 @@ export interface CollectRunResult {
   days: CollectDayReport[];
   totalFailed: number;
   permanentFailuresMarked?: number;
+  failuresByType?: Record<string, number>;
 }
 
 export interface IndexDbComparison {
@@ -244,6 +245,67 @@ async function clearFilingFailureHistory(pool: Pool, accessionNo: string): Promi
   );
 }
 
+const ACCESSION_NO_RE = /^\d{10}-\d{2}-\d{6}$/;
+
+/**
+ * Clears tracked permanent-failure state for a single accession number or all accessions.
+ */
+export async function resetPermanentFailures(
+  pool: Pool,
+  opts: { accessionNo?: string; all?: boolean },
+): Promise<{ clearedCount: number }> {
+  const hasAccession = Boolean(opts.accessionNo?.trim());
+  const hasAll = opts.all === true;
+  if (hasAccession === hasAll) {
+    throw new Error('Specify either --accession <accession_no> or --all');
+  }
+  if (hasAccession) {
+    const acc = opts.accessionNo!.trim();
+    if (!ACCESSION_NO_RE.test(acc)) {
+      throw new Error(`Invalid accession_no format: ${acc}`);
+    }
+    const res = await pool.query(
+      `DELETE FROM "signals".collector_filing_failures WHERE accession_no = $1`,
+      [acc],
+    );
+    return { clearedCount: res.rowCount ?? 0 };
+  }
+  const res = await pool.query(`DELETE FROM "signals".collector_filing_failures`);
+  return { clearedCount: res.rowCount ?? 0 };
+}
+
+/**
+ * Classifies whether a filing failure is strictly filing-specific and eligible to count
+ * toward the 3-attempt permanent-failure cap:
+ * - XML parse errors, oversize rejection, or DTD/entity rejection (FormDParseError / xml_too_large)
+ * - HTTP 404 for the filing document / index.json after fallback (filing_not_found)
+ *
+ * Transient / upstream errors (timeouts, connection errors, DNS errors, HTTP 5xx, 403, 429)
+ * must NEVER count toward permanent failures.
+ */
+export function isPermanentCandidateFilingError(err: unknown): boolean {
+  if (err instanceof FormDParseError) {
+    return true;
+  }
+  if (err instanceof EdgarClientError) {
+    return err.code === 'xml_too_large' || err.code === 'filing_not_found';
+  }
+  return false;
+}
+
+function classifyFailureType(err: unknown): string {
+  if (err instanceof FormDParseError) {
+    return `parse:${err.code}`;
+  }
+  if (err instanceof EdgarClientError) {
+    if (err.httpStatus) {
+      return `${err.code}:http_${err.httpStatus}`;
+    }
+    return err.code;
+  }
+  return 'unexpected_error';
+}
+
 /**
  * Verifies Postgres signals.funding_events row counts against expected daily index counts,
  * reporting permanently failed accessions (3+ failed attempts) separately so they do not
@@ -290,9 +352,10 @@ async function processSingleFiling(deps: {
   entry: DailyIndexEntry;
   logWarning?: ((msg: string) => void) | undefined;
 }): Promise<{
-  status: 'ok' | 'failed' | 'aborted_403';
+  status: 'ok' | 'failed' | 'aborted';
   outcome?: 'inserted_new' | 'inserted_amendment' | 'promoted_orphan_root' | 'already_exists';
   markedPermanent?: boolean;
+  failureType?: string;
   abortReason?: string;
 }> {
   try {
@@ -317,17 +380,19 @@ async function processSingleFiling(deps: {
     return { status: 'ok', outcome: dedupeRes.outcome };
   } catch (err) {
     const safeMsg = sanitizeErrorMessage(err);
-    const isSec403Abort =
+    const failureType = classifyFailureType(err);
+    const isRunAbortError =
       deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
-      (err instanceof EdgarClientError && err.httpStatus === 403 && /3 consecutive/i.test(err.message));
+      (err instanceof EdgarClientError &&
+        (err.code === 'request_budget_exceeded' ||
+          (err.code === 'sec_rate_limited' && /aborting run/i.test(err.message))));
 
-    if (isSec403Abort) {
-      return { status: 'aborted_403', abortReason: safeMsg };
+    if (isRunAbortError) {
+      return { status: 'aborted', failureType, abortReason: safeMsg };
     }
 
-    const isRateLimited = err instanceof EdgarClientError && err.code === 'sec_rate_limited';
     let markedPermanent = false;
-    if (!isRateLimited) {
+    if (isPermanentCandidateFilingError(err)) {
       const lastStatus =
         err instanceof EdgarClientError && err.httpStatus
           ? `http_${err.httpStatus}`
@@ -348,7 +413,7 @@ async function processSingleFiling(deps: {
         `Form D ${deps.entry.accessionNo} failed${markedPermanent ? ' (marked permanent_failure)' : ''}: ${safeMsg}`,
       );
     }
-    return { status: 'failed', markedPermanent };
+    return { status: 'failed', failureType, markedPermanent };
   }
 }
 
@@ -379,6 +444,7 @@ export async function collectDays(deps: {
   const dayReports: CollectDayReport[] = [];
   let totalFailed = 0;
   let permanentFailuresMarked = 0;
+  const failuresByType: Record<string, number> = {};
 
   try {
     for (const day of deps.days) {
@@ -389,10 +455,15 @@ export async function collectDays(deps: {
       } catch (err) {
         const reason = sanitizeErrorMessage(err);
         const durationMs = Math.round(performance.now() - start);
-        const is403Abort =
+        const fType = classifyFailureType(err);
+        failuresByType[fType] = (failuresByType[fType] ?? 0) + 1;
+        const isAbort =
           deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
-          (err instanceof EdgarClientError && err.httpStatus === 403);
-        const status = is403Abort ? 'aborted' : 'partial_failure';
+          (err instanceof EdgarClientError &&
+            (err.code === 'request_budget_exceeded' ||
+              err.httpStatus === 403 ||
+              (err.code === 'sec_rate_limited' && /aborting run/i.test(err.message))));
+        const status = isAbort ? 'aborted' : 'partial_failure';
         await recordCollectorRun(deps.pool, {
           day,
           runType: 'daily',
@@ -404,7 +475,7 @@ export async function collectDays(deps: {
           durationMs,
           errorSummary: reason,
         });
-        if (is403Abort) {
+        if (isAbort) {
           return {
             exitedDueToLock: false,
             aborted: true,
@@ -413,6 +484,7 @@ export async function collectDays(deps: {
             days: dayReports,
             totalFailed: totalFailed + 1,
             permanentFailuresMarked,
+            failuresByType,
           };
         }
         totalFailed += 1;
@@ -503,16 +575,22 @@ export async function collectDays(deps: {
           logWarning: deps.logWarning,
         });
 
-        if (res.status === 'aborted_403') {
+        if (res.status === 'aborted') {
           failed += 1;
           totalFailed += 1;
-          aborted403Reason = res.abortReason ?? 'SEC returned 3 consecutive HTTP 403 responses; aborting run';
+          if (res.failureType) {
+            failuresByType[res.failureType] = (failuresByType[res.failureType] ?? 0) + 1;
+          }
+          aborted403Reason = res.abortReason ?? 'SEC collector run aborted';
           break;
         }
 
         if (res.status === 'failed') {
           failed += 1;
           totalFailed += 1;
+          if (res.failureType) {
+            failuresByType[res.failureType] = (failuresByType[res.failureType] ?? 0) + 1;
+          }
           if (res.markedPermanent) {
             permanentFailuresMarked += 1;
           }
@@ -568,6 +646,7 @@ export async function collectDays(deps: {
           days: dayReports,
           totalFailed,
           permanentFailuresMarked,
+          failuresByType,
         };
       }
 
@@ -612,6 +691,7 @@ export async function collectDays(deps: {
       days: dayReports,
       totalFailed,
       permanentFailuresMarked,
+      failuresByType,
     };
   } finally {
     await releaseCollectorSessionLock(lockClient);
@@ -929,11 +1009,11 @@ export async function runBackfill(deps: {
           entry,
           logWarning: deps.logWarning,
         });
-        if (res.status === 'aborted_403') {
+        if (res.status === 'aborted') {
           failed += 1;
           totalFailed += 1;
           const durationMs = Math.round(performance.now() - start);
-          const reason = res.abortReason ?? 'SEC returned 3 consecutive HTTP 403 responses; aborting backfill';
+          const reason = res.abortReason ?? 'SEC backfill run aborted';
           await recordCollectorRun(deps.pool, {
             day,
             runType: 'backfill',

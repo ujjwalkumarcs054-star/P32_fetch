@@ -18,6 +18,8 @@ export type EdgarErrorCode =
   | 'blocked_sec_host'
   | 'blocked_redirect'
   | 'sec_rate_limited'
+  | 'request_budget_exceeded'
+  | 'filing_not_found'
   | 'xml_too_large'
   | 'sec_fetch_failed'
   | 'invalid_index';
@@ -204,6 +206,9 @@ export interface EdgarClientOptions {
   pauseOnBlockMs?: number;
   maxResponseBytes?: number;
   requestTimeoutMs?: number;
+  maxTotalRequests?: number;
+  abortOnAny403?: boolean;
+  maxConsecutive429BeforeAbort?: number;
   testHooks?: EdgarTestHooks;
 }
 
@@ -517,14 +522,28 @@ export class EdgarClient {
   private readonly rateGate: SecRateGate;
   private readonly dispatcher?: Dispatcher;
   private readonly ownedAgent?: Agent;
+  private readonly maxTotalRequests: number | undefined;
+  private readonly abortOnAny403: boolean;
+  private readonly maxConsecutive429BeforeAbort: number | undefined;
+  private totalRequests = 0;
   private consecutive403Count = 0;
+  private consecutive429Count = 0;
 
   resetConsecutive403Count(): void {
     this.consecutive403Count = 0;
+    this.consecutive429Count = 0;
   }
 
   getConsecutive403Count(): number {
     return this.consecutive403Count;
+  }
+
+  getConsecutive429Count(): number {
+    return this.consecutive429Count;
+  }
+
+  getRequestCount(): number {
+    return this.totalRequests;
   }
 
   constructor(options: EdgarClientOptions) {
@@ -543,6 +562,9 @@ export class EdgarClient {
     this.pauseOnBlockMs = options.pauseOnBlockMs ?? SEC_PAUSE_ON_BLOCK_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? SEC_DEFAULT_MAX_XML_BYTES;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
+    this.maxTotalRequests = options.maxTotalRequests;
+    this.abortOnAny403 = options.abortOnAny403 ?? false;
+    this.maxConsecutive429BeforeAbort = options.maxConsecutive429BeforeAbort;
     this.sleepFn =
       options.testHooks?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
 
@@ -617,7 +639,21 @@ export class EdgarClient {
     let attempt = 0;
 
     while (true) {
+      if (this.maxTotalRequests !== undefined && this.totalRequests >= this.maxTotalRequests) {
+        throw new EdgarClientError(
+          'request_budget_exceeded',
+          `Reached hard cap of ${this.maxTotalRequests} SEC HTTP requests`,
+        );
+      }
+
       await this.acquireSlot();
+      if (this.maxTotalRequests !== undefined && this.totalRequests >= this.maxTotalRequests) {
+        throw new EdgarClientError(
+          'request_budget_exceeded',
+          `Reached hard cap of ${this.maxTotalRequests} SEC HTTP requests`,
+        );
+      }
+      this.totalRequests += 1;
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
@@ -670,6 +706,7 @@ export class EdgarClient {
 
         if (response.status === 404 && opts?.allowNotFound) {
           this.consecutive403Count = 0;
+          this.consecutive429Count = 0;
           await response.body?.cancel();
           return { status: 404, finalUrl: currentUrl, body: '' };
         }
@@ -678,15 +715,33 @@ export class EdgarClient {
           await response.body?.cancel();
           if (response.status === 403) {
             this.consecutive403Count += 1;
+            this.consecutive429Count = 0;
           } else {
+            this.consecutive429Count += 1;
             this.consecutive403Count = 0;
           }
           await this.rateGate.triggerPause(this.pauseOnBlockMs);
-          if (response.status === 403 && this.consecutive403Count >= 3) {
+          if (
+            response.status === 403 &&
+            (this.abortOnAny403 || this.consecutive403Count >= 3)
+          ) {
             throw new EdgarClientError(
               'sec_rate_limited',
-              'SEC returned 3 consecutive HTTP 403 responses; aborting run',
+              this.abortOnAny403
+                ? 'SEC returned HTTP 403; aborting run immediately'
+                : 'SEC returned 3 consecutive HTTP 403 responses; aborting run',
               403,
+            );
+          }
+          if (
+            response.status === 429 &&
+            this.maxConsecutive429BeforeAbort !== undefined &&
+            this.consecutive429Count >= this.maxConsecutive429BeforeAbort
+          ) {
+            throw new EdgarClientError(
+              'sec_rate_limited',
+              `SEC returned ${this.consecutive429Count} consecutive HTTP 429 responses; aborting run`,
+              429,
             );
           }
           if (attempt < this.maxRetries) {
@@ -702,6 +757,7 @@ export class EdgarClient {
 
         if (response.status >= 500) {
           this.consecutive403Count = 0;
+          this.consecutive429Count = 0;
           await response.body?.cancel();
           if (attempt < this.maxRetries) {
             attempt += 1;
@@ -718,6 +774,7 @@ export class EdgarClient {
 
         if (response.status < 200 || response.status >= 300) {
           this.consecutive403Count = 0;
+          this.consecutive429Count = 0;
           await response.body?.cancel();
           throw new EdgarClientError(
             'sec_fetch_failed',
@@ -727,6 +784,7 @@ export class EdgarClient {
         }
 
         this.consecutive403Count = 0;
+        this.consecutive429Count = 0;
         const body = await this.readBodyWithLimit(response);
         return { status: response.status, finalUrl: currentUrl, body };
       } catch (err) {
@@ -780,7 +838,14 @@ export class EdgarClient {
       };
     }
 
-    const indexRes = await this.getText(entry.indexJsonUrl, { allowNotFound: false });
+    const indexRes = await this.getText(entry.indexJsonUrl, { allowNotFound: true });
+    if (indexRes.status === 404) {
+      throw new EdgarClientError(
+        'filing_not_found',
+        'Filing primary_doc.xml and index.json both returned HTTP 404',
+        404,
+      );
+    }
     let parsedJson: SecIndexJson;
     try {
       parsedJson = JSON.parse(indexRes.body) as SecIndexJson;
@@ -791,13 +856,21 @@ export class EdgarClient {
     const fallbackFile = selectPrimaryXmlFromIndexJson(parsedJson);
     if (!fallbackFile) {
       throw new EdgarClientError(
-        'sec_fetch_failed',
+        'filing_not_found',
         'No XML filing document found in SEC index.json',
+        404,
       );
     }
 
     const fallbackUrl = new URL(fallbackFile, entry.indexJsonUrl).toString();
-    const xmlRes = await this.getText(fallbackUrl, { allowNotFound: false });
+    const xmlRes = await this.getText(fallbackUrl, { allowNotFound: true });
+    if (xmlRes.status === 404) {
+      throw new EdgarClientError(
+        'filing_not_found',
+        'Fallback filing XML document returned HTTP 404',
+        404,
+      );
+    }
     return {
       url: xmlRes.finalUrl,
       rawXml: xmlRes.body,

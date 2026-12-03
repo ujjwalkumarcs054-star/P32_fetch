@@ -9,9 +9,12 @@ import { sendSlackAlert } from '../src/p32/alerts.js';
 import {
   collectDays,
   type DailyIndexEntry,
+  isPermanentCandidateFilingError,
+  resetPermanentFailures,
   verifyIndexVsDbCounts,
 } from '../src/p32/collector.js';
-import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
+import { createPgSecRateGate, EdgarClient, EdgarClientError } from '../src/p32/edgar-client.js';
+import { FormDParseError } from '../src/p32/parser.js';
 import {
   DAILY_CATCHUP_MAX_AGE_MS,
   MIN_DAILY_ATTEMPT_SPACING_MS,
@@ -390,10 +393,15 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
           .intercept({ path: `/Archives/edgar/data/${cik}/000${cik}26000001/primary_doc.xml`, method: 'GET' })
           .reply(200, makeXml(cik, `Batch Tech ${i} Inc`));
       }
-      // Filing #25 fails HTTP 500 on attempts 1, 2, 3 (must NEVER be requested on attempt 4!)
+      // Filing #25 returns HTTP 404 on primary_doc.xml AND index.json (after fallback) on attempts 1, 2, 3
+      // -> counts as filing-specific failure and becomes permanent_failure on attempt 3 (must NEVER be requested on attempt 4!)
       secPool
         .intercept({ path: '/Archives/edgar/data/5000025/000500002526000001/primary_doc.xml', method: 'GET' })
-        .reply(500, 'Broken upstream XML')
+        .reply(404, 'Not found')
+        .times(3);
+      secPool
+        .intercept({ path: '/Archives/edgar/data/5000025/000500002526000001/index.json', method: 'GET' })
+        .reply(404, 'Not found')
         .times(3);
 
       // Run 1 & 2: failed=1 (< 3 attempts), verifyIndexVsDbCounts reports mismatch
@@ -611,6 +619,172 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
       await app.close();
       await mockSec.close();
       await mockSlack.close();
+      await db.drop();
+    }
+  });
+
+  it('counts ONLY filing-specific errors (parse, DTD, oversize, 404 after fallback) toward permanent_failure and never transient errors (timeout, conn, DNS, 5xx, 403, 429); resetPermanentFailures works via library and CLI', async () => {
+    // Unit classification checks for BOTH groups
+    expect(isPermanentCandidateFilingError(new FormDParseError('invalid_form_d_xml', 'bad xml'))).toBe(true);
+    expect(isPermanentCandidateFilingError(new FormDParseError('xml_dtd_forbidden', 'DOCTYPE found'))).toBe(true);
+    expect(isPermanentCandidateFilingError(new FormDParseError('xml_too_large', '> 10MB'))).toBe(true);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('xml_too_large', 'too big'))).toBe(true);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('filing_not_found', '404 after fallback', 404))).toBe(true);
+
+    // Must NOT count toward permanent failures:
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_fetch_failed', 'HTTP 500', 500))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_fetch_failed', 'HTTP 503', 503))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_rate_limited', 'HTTP 403', 403))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_rate_limited', 'HTTP 429', 429))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_fetch_failed', 'Request aborted / timeout'))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_fetch_failed', 'connect ECONNREFUSED 127.0.0.1:443'))).toBe(false);
+    expect(isPermanentCandidateFilingError(new EdgarClientError('sec_fetch_failed', 'getaddrinfo ENOTFOUND www.sec.gov'))).toBe(false);
+
+    const db = await createThrowawayTestDb();
+    const mockSec = new MockAgent();
+    mockSec.disableNetConnect();
+    const secPool = mockSec.get('https://www.sec.gov');
+
+    try {
+      const rateGate = createPgSecRateGate(db.signalsPool, { sleepFn: async () => undefined });
+      const client = new EdgarClient({
+        secUserAgent: 'NamekartResearch/1.0 (ops@synthetic-test.invalid)',
+        rateGate,
+        maxRetries: 0,
+        pauseOnBlockMs: 1,
+        testHooks: {
+          createDispatcher: () => mockSec,
+          sleepFn: async () => undefined,
+        },
+      });
+
+      const idxBody = [
+        IDX_HEADER,
+        // 1: DTD rejection -> counts
+        'D   DtdReject Corp     0009100001   20261025   edgar/data/9100001/0009100001-26-000001.txt',
+        // 2: Invalid XML -> counts
+        'D   BadXml Corp        0009100002   20261025   edgar/data/9100002/0009100002-26-000001.txt',
+        // 3: 404 after index.json fallback -> counts
+        'D   NotFound Corp      0009100003   20261025   edgar/data/9100003/0009100003-26-000001.txt',
+        // 4: HTTP 500 -> MUST NOT count
+        'D   Err500 Corp        0009100004   20261025   edgar/data/9100004/0009100004-26-000001.txt',
+        // 5: Connection/DNS error -> MUST NOT count
+        'D   ConnErr Corp       0009100005   20261025   edgar/data/9100005/0009100005-26-000001.txt',
+        // 6: HTTP 429 -> MUST NOT count
+        'D   Err429 Corp        0009100006   20261025   edgar/data/9100006/0009100006-26-000001.txt',
+      ].join('\n');
+
+      for (let run = 1; run <= 3; run += 1) {
+        secPool
+          .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261025.idx', method: 'GET' })
+          .reply(200, idxBody);
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100001/000910000126000001/primary_doc.xml', method: 'GET' })
+          .reply(200, '<!DOCTYPE foo><edgarSubmission/>');
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100002/000910000226000001/primary_doc.xml', method: 'GET' })
+          .reply(200, '<notValidFormD>');
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100003/000910000326000001/primary_doc.xml', method: 'GET' })
+          .reply(404, 'missing primary');
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100003/000910000326000001/index.json', method: 'GET' })
+          .reply(200, JSON.stringify({ directory: { item: [{ name: 'alt_doc.xml' }] } }));
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100003/000910000326000001/alt_doc.xml', method: 'GET' })
+          .reply(404, 'missing fallback');
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100004/000910000426000001/primary_doc.xml', method: 'GET' })
+          .reply(500, 'upstream 500');
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100005/000910000526000001/primary_doc.xml', method: 'GET' })
+          .replyWithError(new Error('getaddrinfo ENOTFOUND www.sec.gov'));
+        secPool
+          .intercept({ path: '/Archives/edgar/data/9100006/000910000626000001/primary_doc.xml', method: 'GET' })
+          .reply(429, 'rate limited');
+
+        await collectDays({ pool: db.signalsPool, client, days: ['2026-10-25'] });
+      }
+
+      const trackedRes = await db.signalsPool.query<{
+        accession_no: string;
+        attempt_count: number;
+        permanent_failure: boolean;
+      }>(
+        `SELECT accession_no, attempt_count, permanent_failure
+         FROM "signals".collector_filing_failures
+         ORDER BY accession_no`,
+      );
+      expect(trackedRes.rows).toEqual([
+        { accession_no: '0009100001-26-000001', attempt_count: 3, permanent_failure: true },
+        { accession_no: '0009100002-26-000001', attempt_count: 3, permanent_failure: true },
+        { accession_no: '0009100003-26-000001', attempt_count: 3, permanent_failure: true },
+      ]);
+
+      // Reset one accession cleanly, then reset all
+      const clearedOne = await resetPermanentFailures(db.signalsPool, {
+        accessionNo: '0009100002-26-000001',
+      });
+      expect(clearedOne.clearedCount).toBe(1);
+
+      const remaining = await db.signalsPool.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM "signals".collector_filing_failures`,
+      );
+      expect(remaining.rows[0]?.cnt).toBe('2');
+
+      // Test CLI script scripts/reset-permanent-failures.ts against throwaway DB (using signals_app URL & no secrets leaked)
+      const cliOk = await execFileAsync(
+        'npx',
+        ['tsx', 'scripts/reset-permanent-failures.ts', '--all'],
+        {
+          shell: process.platform === 'win32',
+          env: {
+            ...process.env,
+            DATABASE_URL: db.fetchUrl,
+            SIGNALS_DATABASE_URL: db.signalsUrl,
+          },
+          timeout: 15_000,
+        },
+      );
+      expect(JSON.parse(cliOk.stdout.trim())).toEqual({
+        ok: true,
+        scope: 'all',
+        clearedCount: 2,
+      });
+
+      const afterCli = await db.signalsPool.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM "signals".collector_filing_failures`,
+      );
+      expect(afterCli.rows[0]?.cnt).toBe('0');
+
+      // CLI rejects invalid args without leaking DB URL
+      let cliFailed = false;
+      let cliErr = '';
+      try {
+        await execFileAsync(
+          'npx',
+          ['tsx', 'scripts/reset-permanent-failures.ts', '--accession', 'not-valid'],
+          {
+            shell: process.platform === 'win32',
+            env: {
+              ...process.env,
+              DATABASE_URL: db.fetchUrl,
+              SIGNALS_DATABASE_URL: db.signalsUrl,
+            },
+            timeout: 15_000,
+          },
+        );
+      } catch (err) {
+        cliFailed = true;
+        cliErr = (err as { stderr?: string }).stderr ?? '';
+      }
+      expect(cliFailed).toBe(true);
+      expect(cliErr).toContain('Invalid accession_no format');
+      expect(cliErr).not.toContain('postgres://');
+
+      await client.close();
+    } finally {
+      await mockSec.close();
       await db.drop();
     }
   });
