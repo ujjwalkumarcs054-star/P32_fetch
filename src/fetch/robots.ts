@@ -1,5 +1,7 @@
-import { FetchServiceError } from './extract.js';
+import { FetchServiceError, ROBOTS_BLOCK_REASONS, type RobotsBlockReason } from './extract.js';
 import { safeFetchStatic, type SafeFetchTestHooks } from './safe-fetch.js';
+
+export { ROBOTS_BLOCK_REASONS, type RobotsBlockReason };
 
 /**
  * Configurable in-code hard denylist (always enforced, no override).
@@ -74,6 +76,7 @@ interface RobotsRule {
 export interface ParsedRobots {
   rules: RobotsRule[];
   crawlDelayMs: number | null;
+  ruleGroup: 'user_agent' | 'wildcard';
 }
 
 export function parseRobotsTxt(content: string, botName = 'namekartfetch'): ParsedRobots {
@@ -145,6 +148,7 @@ export function parseRobotsTxt(content: string, botName = 'namekartfetch'): Pars
     g.agents.some((a) => a !== '*' && (targetAgent === a || targetAgent.startsWith(a) || a.startsWith(targetAgent))),
   );
   const wildcard = groups.filter((g) => g.agents.includes('*'));
+  const ruleGroup: 'user_agent' | 'wildcard' = specific.length > 0 ? 'user_agent' : 'wildcard';
   const selected = specific.length > 0 ? specific : wildcard;
 
   const rules: RobotsRule[] = [];
@@ -156,7 +160,7 @@ export function parseRobotsTxt(content: string, botName = 'namekartfetch'): Pars
     }
   }
 
-  return { rules, crawlDelayMs };
+  return { rules, crawlDelayMs, ruleGroup };
 }
 
 function matchRobotsPattern(pathAndQuery: string, pattern: string): boolean {
@@ -219,6 +223,48 @@ interface CacheEntry {
   expiresAt: number;
   checkedAtIso: string;
   reason?: string;
+  robotsReason?: RobotsBlockReason;
+}
+
+function classifyRobotsStatusReason(status: number): RobotsBlockReason {
+  if (status === 401 || status === 403) return 'robots_http_401_403';
+  if (status === 429) return 'robots_http_429';
+  if (status >= 500 && status <= 599) return 'robots_http_5xx';
+  return 'robots_http_other';
+}
+
+function classifyRobotsErrorReason(err: unknown): RobotsBlockReason {
+  if (err instanceof FetchServiceError) {
+    if (err.code === 'blocked_by_site') {
+      if (err.upstreamStatus !== undefined) {
+        return classifyRobotsStatusReason(err.upstreamStatus);
+      }
+      return 'robots_http_401_403';
+    }
+    if (
+      err.code === 'timeout' ||
+      /timed out|timeout|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT/i.test(
+        err.message,
+      )
+    ) {
+      return 'robots_timeout';
+    }
+    if (err.code === 'robots_disallowed') {
+      return err.robotsReason ?? 'denylist';
+    }
+    return 'robots_connection_error';
+  }
+  if (
+    err instanceof Error &&
+    (err.name === 'AbortError' ||
+      err.name === 'TimeoutError' ||
+      /timed out|timeout|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT/i.test(
+        err.message,
+      ))
+  ) {
+    return 'robots_timeout';
+  }
+  return 'robots_connection_error';
 }
 
 export interface RobotsCheckerOptions {
@@ -297,22 +343,26 @@ export class RobotsChecker {
       }
 
       // Fail closed on 5xx or unexpected non-200/404/410 statuses
+      const httpReason = classifyRobotsStatusReason(res.status);
       return {
         kind: 'fail_closed',
         expiresAt: nowMs + this.negativeTtlMs,
         checkedAtIso,
         reason: `robots.txt returned HTTP ${res.status}`,
+        robotsReason: httpReason,
       };
     } catch (err) {
       if (err instanceof FetchServiceError && (err.code === 'bad_scheme' || err.code === 'blocked_address')) {
         throw err;
       }
       // Fail closed on 429/403 (blocked_by_site), timeout, or network error
+      const catchReason = classifyRobotsErrorReason(err);
       return {
         kind: 'fail_closed',
         expiresAt: nowMs + this.negativeTtlMs,
         checkedAtIso,
         reason: 'robots.txt unreachable, timed out, or rate-limited',
+        robotsReason: catchReason,
       };
     }
   }
@@ -358,6 +408,9 @@ export class RobotsChecker {
         'robots_disallowed',
         `Domain is on the hard denylist: ${parsed.hostname}`,
         403,
+        undefined,
+        undefined,
+        'denylist',
       );
     }
 
@@ -369,6 +422,9 @@ export class RobotsChecker {
         'robots_disallowed',
         entry.reason ?? 'robots.txt check failed closed',
         403,
+        undefined,
+        undefined,
+        entry.robotsReason ?? 'robots_connection_error',
       );
     }
 
@@ -383,10 +439,15 @@ export class RobotsChecker {
     const pathAndQuery = `${parsed.pathname || '/'}${parsed.search}`;
     const allowed = isPathAllowedByRobots(pathAndQuery, entry.parsed!);
     if (!allowed) {
+      const disallowReason: RobotsBlockReason =
+        entry.parsed!.ruleGroup === 'user_agent' ? 'disallow_user_agent' : 'disallow_wildcard';
       throw new FetchServiceError(
         'robots_disallowed',
         `Path disallowed by robots.txt: ${parsed.pathname || '/'}`,
         403,
+        undefined,
+        undefined,
+        disallowReason,
       );
     }
 

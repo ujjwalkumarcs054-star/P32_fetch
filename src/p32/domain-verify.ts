@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import type { Pool } from 'pg';
 import { fetch as undiciFetch, type Dispatcher } from 'undici';
+import { ROBOTS_BLOCK_REASONS, type RobotsBlockReason } from '../fetch/extract.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import type { EdgarClient } from './edgar-client.js';
 
@@ -163,6 +164,7 @@ export interface FetchServicePageResult {
   title: string | null;
   text: string | null;
   error?: string;
+  robotsReason?: RobotsBlockReason;
 }
 
 export interface DomainVerifyTestHooks {
@@ -238,6 +240,7 @@ export interface IssuerVerificationOutcome {
 export interface FetchOutcomeCounts {
   ok200: number;
   robots: number;
+  unreachable: number;
   blocked_address: number;
   timeout: number;
   other: number;
@@ -257,6 +260,8 @@ export interface VerifyDomainsReport {
   maxFetchCallsPerRun: number;
   fetchOutcomesByCategory: FetchOutcomeCounts;
   robotsBlockedCount: number;
+  unreachableCount: number;
+  robotsByReason: Partial<Record<RobotsBlockReason, number>>;
   parkedOrForSaleCount: number;
   placeholderCount: number;
   verifiedBySignal: Record<string, number>;
@@ -265,16 +270,36 @@ export interface VerifyDomainsReport {
   outcomes: IssuerVerificationOutcome[];
 }
 
-function classifyFetchOutcomeCategory(
-  page: FetchServicePageResult,
-): { category: keyof FetchOutcomeCounts; isNetworkFailure: boolean } {
+const VALID_ROBOTS_REASON_SET = new Set<string>(ROBOTS_BLOCK_REASONS);
+
+function isRobotsUnreachableReason(reason: RobotsBlockReason | undefined): boolean {
+  return reason === 'robots_timeout' || reason === 'robots_connection_error';
+}
+
+function classifyFetchOutcomeCategory(page: FetchServicePageResult): {
+  category: keyof FetchOutcomeCounts;
+  isNetworkFailure: boolean;
+  robotsReason?: RobotsBlockReason;
+} {
   if (page.ok && page.httpStatus === 200 && (page.upstreamStatus ?? 200) === 200) {
     return { category: 'ok200', isNetworkFailure: false };
   }
   if (!page.ok) {
     const err = (page.error ?? '').toLowerCase();
     if (err === 'robots_disallowed') {
-      return { category: 'robots', isNetworkFailure: false };
+      const rr = page.robotsReason;
+      if (isRobotsUnreachableReason(rr)) {
+        return {
+          category: 'unreachable',
+          isNetworkFailure: true,
+          ...(rr ? { robotsReason: rr } : {}),
+        };
+      }
+      return {
+        category: 'robots',
+        isNetworkFailure: false,
+        ...(rr ? { robotsReason: rr } : {}),
+      };
     }
     if (err === 'blocked_address') {
       return { category: 'blocked_address', isNetworkFailure: false };
@@ -589,10 +614,15 @@ async function fetchViaFetchService(params: {
       title?: string | null;
       text?: string | null;
       error?: string;
+      robots_reason?: string;
       message?: string;
     };
 
     if (res.status !== 200) {
+      const robotsReason =
+        typeof data.robots_reason === 'string' && VALID_ROBOTS_REASON_SET.has(data.robots_reason)
+          ? (data.robots_reason as RobotsBlockReason)
+          : undefined;
       return {
         ok: false,
         httpStatus: res.status,
@@ -600,6 +630,7 @@ async function fetchViaFetchService(params: {
         title: null,
         text: null,
         error: data.error ?? `fetch service HTTP ${res.status}`,
+        ...(robotsReason ? { robotsReason } : {}),
       };
     }
 
@@ -732,15 +763,18 @@ export async function verifyCompanyDomains(
   let guessCount = 0;
   let noneCount = 0;
   let robotsBlockedCount = 0;
+  let unreachableCount = 0;
   let parkedOrForSaleCount = 0;
   let placeholderCount = 0;
   const fetchOutcomesByCategory: FetchOutcomeCounts = {
     ok200: 0,
     robots: 0,
+    unreachable: 0,
     blocked_address: 0,
     timeout: 0,
     other: 0,
   };
+  const robotsByReason: Partial<Record<RobotsBlockReason, number>> = {};
   const verifiedBySignal: Record<string, number> = {};
   const skippedDueToSecCap: string[] = [];
   const skippedDueToFetchCap: string[] = [];
@@ -761,6 +795,10 @@ export async function verifyCompanyDomains(
 
     const outcomeInfo = classifyFetchOutcomeCategory(page);
     fetchOutcomesByCategory[outcomeInfo.category] += 1;
+    if (outcomeInfo.robotsReason) {
+      robotsByReason[outcomeInfo.robotsReason] =
+        (robotsByReason[outcomeInfo.robotsReason] ?? 0) + 1;
+    }
     if (outcomeInfo.isNetworkFailure) {
       consecutiveNetworkFailures += 1;
     } else {
@@ -768,7 +806,11 @@ export async function verifyCompanyDomains(
     }
 
     const evalRes = evaluatePageVerification({ issuer, page, source });
-    if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
+    if (outcomeInfo.category === 'robots') {
+      robotsBlockedCount += 1;
+    } else if (outcomeInfo.category === 'unreachable') {
+      unreachableCount += 1;
+    }
     if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
     if (evalRes.isPlaceholder) placeholderCount += 1;
 
@@ -942,6 +984,8 @@ export async function verifyCompanyDomains(
     maxFetchCallsPerRun,
     fetchOutcomesByCategory,
     robotsBlockedCount,
+    unreachableCount,
+    robotsByReason,
     parkedOrForSaleCount,
     placeholderCount,
     verifiedBySignal,

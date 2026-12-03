@@ -388,6 +388,8 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       expect(report.fetchCallsUsed).toBe(6);
       expect(report.secRequestsUsed).toBe(5);
       expect(report.robotsBlockedCount).toBe(1);
+      expect(report.unreachableCount).toBe(0);
+      expect(report.robotsByReason).toEqual({ disallow_wildcard: 1 });
       expect(report.parkedOrForSaleCount).toBe(1);
       expect(report.placeholderCount).toBe(0);
       expect(report.verifiedBySignal).toEqual({
@@ -717,12 +719,218 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       expect(report.fetchOutcomesByCategory).toEqual({
         ok200: 0,
         robots: 0,
+        unreachable: 0,
         blocked_address: 0,
         timeout: 5,
         other: 5,
       });
     } finally {
       await fetchMock.close();
+      await db.drop();
+    }
+  });
+
+  it('records bounded robots_reason sub-reasons in fetch_logs and separates unreachable timeouts/connection errors from real robots disallows in domain-verify reports', async () => {
+    const db = await createThrowawayTestDb();
+    const fetchMock = new MockAgent();
+    fetchMock.disableNetConnect();
+    const secMock = new MockAgent();
+    secMock.disableNetConnect();
+
+    const p32FetchToken = generateRawToken();
+    const tokenStore: TokenStore = {
+      async listActiveTokens() {
+        return [
+          {
+            caller_name: 'p32',
+            token_hash: hashToken(p32FetchToken),
+            requests_per_minute: 500,
+            render_budget_per_day: 0,
+            allowed_modes: ['static'],
+            max_bytes: 5 * 1024 * 1024,
+            scopes: [],
+          },
+        ];
+      },
+    };
+
+    const config: AppConfig = {
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      databaseUrl: db.fetchUrl,
+      signalsRoDatabaseUrl: db.signalsRoUrl,
+      botInfoUrl: 'https://bot.namekart-test.invalid/bot',
+      userAgent: 'NamekartFetch/1.0 (+https://bot.namekart-test.invalid/bot)',
+      defaultTimeoutMs: 5000,
+      renderDefaultTimeoutMs: 20000,
+      maxTimeoutMs: 30000,
+      defaultMaxBytes: 5 * 1024 * 1024,
+      maxDecompressedBytes: 20 * 1024 * 1024,
+      browserMaxConcurrent: 2,
+      browserMaxQueue: 10,
+      browserRecyclePages: 200,
+      browserRecycleMinutes: 30,
+      shotsDir: '/tmp/phase10-robots-unused',
+      shotsMaxBytes: 5 * 1024 * 1024 * 1024,
+      domainMinIntervalMs: 1,
+      robotsCacheTtlMs: 86_400_000,
+      metricsToken: generateRawToken(),
+    };
+
+    const secPool = secMock.get('https://data.sec.gov');
+    const scenarios = [
+      { cik: '0000770001', norm: 'uaagent', website: null, host: 'uaagent.com', kind: 'ua_disallow' },
+      { cik: '0000770002', norm: 'starbot', website: null, host: 'starbot.com', kind: 'star_disallow' },
+      { cik: '0000770003', norm: 'denyissuer', website: 'https://linkedin.com/company/x', host: null, kind: 'denylist' },
+      { cik: '0000770004', norm: 'rob403', website: null, host: 'rob403.com', kind: 'http403' },
+      { cik: '0000770005', norm: 'rob503', website: null, host: 'rob503.com', kind: 'http503' },
+      { cik: '0000770006', norm: 'rob429', website: null, host: 'rob429.com', kind: 'http429' },
+      { cik: '0000770007', norm: 'robtime', website: null, host: 'robtime.com', kind: 'timeout' },
+      { cik: '0000770008', norm: 'robconn', website: null, host: 'robconn.com', kind: 'conn' },
+    ] as const;
+
+    const resolvable = new Set<string>();
+    for (const sc of scenarios) {
+      secPool
+        .intercept({ path: `/submissions/CIK${sc.cik}.json`, method: 'GET' })
+        .reply(200, JSON.stringify(sc.website ? { website: sc.website } : {}));
+      if (!sc.host) continue;
+      resolvable.add(sc.host);
+      const p = fetchMock.get(`https://${sc.host}`);
+      if (sc.kind === 'ua_disallow') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(
+          200,
+          'User-agent: NamekartFetch\nDisallow: /\n\nUser-agent: *\nAllow: /\n',
+        );
+      } else if (sc.kind === 'star_disallow') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(200, 'User-agent: *\nDisallow: /\n');
+      } else if (sc.kind === 'http403') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(403, 'Forbidden');
+      } else if (sc.kind === 'http503') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(503, 'Backend unavailable');
+      } else if (sc.kind === 'http429') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(429, 'Too many requests');
+      } else if (sc.kind === 'timeout') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).replyWithError(
+          Object.assign(new Error('The operation was aborted due to timeout'), { name: 'AbortError' }),
+        );
+      } else if (sc.kind === 'conn') {
+        p.intercept({ path: '/robots.txt', method: 'GET' }).replyWithError(
+          Object.assign(new Error('connect ECONNREFUSED 93.184.216.34:443'), { code: 'ECONNREFUSED' }),
+        );
+      }
+    }
+
+    const app = await buildServer({
+      config,
+      pool: db.fetchPool,
+      signalsRoPool: db.signalsRoPool,
+      tokenStore,
+      testHooks: {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 as const }],
+        createDispatcher: () => fetchMock,
+      },
+    });
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+    const fetchBaseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      await db.signalsPool.query(
+        `UPDATE "signals".sec_rate_limit_state SET next_slot_at = '-infinity', pause_until = '-infinity' WHERE id = 1`,
+      );
+      for (const sc of scenarios) {
+        const acc = `0000${sc.cik.slice(-6)}-26-000001`;
+        await db.signalsPool.query(
+          `INSERT INTO "signals".funding_events (
+             accession_no, form_type, filed_date, cik, company_name, normalized_name,
+             hq_city, hq_state_or_country, industry_group, is_fund, looks_like_vehicle,
+             is_amendment, round_root_accession, orphan_amendment, raw_xml, source_url
+           ) VALUES (
+             $1, 'D', '2026-12-01', $2, $3, $4,
+             'Austin', 'TX', 'Technology', false, false,
+             false, $1, false, '<x/>', 'https://www.sec.gov/x.xml'
+           )`,
+          [acc, sc.cik, `${sc.norm} Corp.`, sc.norm],
+        );
+      }
+
+      const edgarClient = new EdgarClient({
+        secUserAgent: 'NamekartPhase10Test/1.0 (ops@synthetic-test.invalid)',
+        rateGate: createPgSecRateGate(db.signalsPool, { sleepFn: async () => undefined }),
+        maxRps: 500,
+        testHooks: { createDispatcher: () => secMock, sleepFn: async () => undefined },
+      });
+
+      const report = await verifyCompanyDomains({
+        pool: db.signalsPool,
+        edgarClient,
+        fetchBaseUrl,
+        fetchToken: p32FetchToken,
+        botInfoUrl: config.botInfoUrl,
+        maxFetchCallsPerRun: 50,
+        maxSecRequestsPerRun: 20,
+        testHooks: { dnsLookup: async (h) => resolvable.has(h) },
+      });
+
+      // Confidence results remain unchanged ('none' for every blocked/unreachable issuer)
+      expect(report.verifiedCount).toBe(0);
+      expect(report.guessCount).toBe(0);
+      expect(report.noneCount).toBe(8);
+      expect(report.aborted).toBe(false);
+
+      // Reporting splits real robots disallows (6) from unreachable robots timeouts/connection errors (2)
+      expect(report.robotsBlockedCount).toBe(6);
+      expect(report.unreachableCount).toBe(2);
+      expect(report.fetchOutcomesByCategory).toEqual({
+        ok200: 0,
+        robots: 6,
+        unreachable: 2,
+        blocked_address: 0,
+        timeout: 0,
+        other: 0,
+      });
+      expect(report.robotsByReason).toEqual({
+        disallow_user_agent: 1,
+        disallow_wildcard: 1,
+        denylist: 1,
+        robots_http_401_403: 1,
+        robots_http_5xx: 1,
+        robots_http_429: 1,
+        robots_timeout: 1,
+        robots_connection_error: 1,
+      });
+
+      // Verify exact bounded enum values stored in "fetch".fetch_logs (zero URLs or bodies)
+      const logRows = await db.fetchPool.query<{ requested_url: string; error_code: string; robots_reason: string | null }>(
+        `SELECT requested_url, error_code, robots_reason FROM "fetch".fetch_logs ORDER BY requested_url`,
+      );
+      expect(logRows.rows).toHaveLength(8);
+      const byUrl = new Map(logRows.rows.map((r) => [r.requested_url, r.robots_reason]));
+      expect(byUrl.get('https://uaagent.com/')).toBe('disallow_user_agent');
+      expect(byUrl.get('https://starbot.com/')).toBe('disallow_wildcard');
+      expect(byUrl.get('https://linkedin.com/')).toBe('denylist');
+      expect(byUrl.get('https://rob403.com/')).toBe('robots_http_401_403');
+      expect(byUrl.get('https://rob503.com/')).toBe('robots_http_5xx');
+      expect(byUrl.get('https://rob429.com/')).toBe('robots_http_429');
+      expect(byUrl.get('https://robtime.com/')).toBe('robots_timeout');
+      expect(byUrl.get('https://robconn.com/')).toBe('robots_connection_error');
+
+      // CHECK constraint prevents storing free-form strings in robots_reason
+      await expect(
+        db.fetchPool.query(
+          `INSERT INTO "fetch".fetch_logs (id, caller_name, requested_url, mode_used, error_code, robots_reason)
+           VALUES ('ftc_badreason', 'p32', 'https://bad.example/', 'static', 'robots_disallowed', 'https://secret-body-leak.example/')`,
+        ),
+      ).rejects.toThrow();
+
+      await edgarClient.close();
+    } finally {
+      await app.close();
+      await fetchMock.close();
+      await secMock.close();
       await db.drop();
     }
   });

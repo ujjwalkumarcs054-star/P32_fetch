@@ -98,12 +98,16 @@ const DEFAULT_RECYCLE_MS = 30 * 60 * 1000;
 const VIEWPORT_WIDTH = 1280;
 const VIEWPORT_HEIGHT = 800;
 
-function mapProxyBlockToError(code: string | undefined, message: string): FetchServiceError {
+function mapProxyBlockToError(
+  code: string | undefined,
+  message: string,
+  robotsReason?: import('./extract.js').RobotsBlockReason,
+): FetchServiceError {
   if (code === 'bad_scheme') {
     return new FetchServiceError('bad_scheme', message, 400);
   }
   if (code === 'robots_disallowed') {
-    return new FetchServiceError('robots_disallowed', message, 403);
+    return new FetchServiceError('robots_disallowed', message, 403, undefined, undefined, robotsReason);
   }
   return new FetchServiceError('blocked_address', message, 400);
 }
@@ -470,7 +474,7 @@ export class BrowserPool {
         const newBlocked = this.recentBlockedEvents.slice(blockedBaseline);
         const navBlock = newBlocked.find((ev) => ev.method === 'CONNECT' || ev.method === 'GET');
         if (navBlock) {
-          throw mapProxyBlockToError(navBlock.code, navBlock.message);
+          throw mapProxyBlockToError(navBlock.code, navBlock.message, navBlock.robotsReason);
         }
 
         const lastRedirect = redirects[redirects.length - 1];
@@ -503,10 +507,15 @@ export class BrowserPool {
       }
 
       if (mainFrameBlockedProxyBody) {
-        const blockedInfo = mainFrameBlockedProxyBody as { error?: string; message?: string };
+        const blockedInfo = mainFrameBlockedProxyBody as {
+          error?: string;
+          robots_reason?: import('./extract.js').RobotsBlockReason;
+          message?: string;
+        };
         throw mapProxyBlockToError(
           blockedInfo.error,
           blockedInfo.message ?? 'Blocked by filtering proxy',
+          blockedInfo.robots_reason,
         );
       }
 
@@ -514,7 +523,11 @@ export class BrowserPool {
       const finalNavUrl = page.url();
       const matchingNavBlock = postGotoBlocked.find((ev) => ev.url === finalNavUrl);
       if (matchingNavBlock) {
-        throw mapProxyBlockToError(matchingNavBlock.code, matchingNavBlock.message);
+        throw mapProxyBlockToError(
+          matchingNavBlock.code,
+          matchingNavBlock.message,
+          matchingNavBlock.robotsReason,
+        );
       }
 
       // Re-check robots.txt on every redirect hop and final URL (including HTTPS 3xx redirects)

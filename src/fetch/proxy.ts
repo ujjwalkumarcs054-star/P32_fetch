@@ -1,7 +1,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { FetchServiceError } from './extract.js';
+import { FetchServiceError, type RobotsBlockReason } from './extract.js';
 import { isDenylistedHostname, type RobotsChecker } from './robots.js';
 import { SsrfError, systemDnsLookup, vetUrl, type DnsLookupFn, type VettedTarget } from './ssrf.js';
 
@@ -10,6 +10,7 @@ export interface BlockedProxyEvent {
   method: string;
   code: string;
   message: string;
+  robotsReason?: RobotsBlockReason;
 }
 
 export interface FilteringProxyTestHooks {
@@ -147,9 +148,10 @@ export async function startFilteringProxy(
           method: req.method ?? 'GET',
           code: 'robots_disallowed',
           message,
+          robotsReason: 'denylist',
         });
         res.writeHead(403, { 'content-type': 'application/json', connection: 'close' });
-        res.end(JSON.stringify({ error: 'robots_disallowed', message }));
+        res.end(JSON.stringify({ error: 'robots_disallowed', robots_reason: 'denylist', message }));
         return;
       }
 
@@ -159,15 +161,23 @@ export async function startFilteringProxy(
           await testHooks.robotsChecker.checkUrl(targetUrl);
         } catch (err) {
           const code = err instanceof FetchServiceError ? err.code : 'robots_disallowed';
+          const robotsReason = err instanceof FetchServiceError ? err.robotsReason : undefined;
           const message = err instanceof Error ? err.message : 'Disallowed by robots.txt';
           testHooks?.onBlocked?.({
             url: targetUrl,
             method: req.method ?? 'GET',
             code,
             message,
+            ...(robotsReason ? { robotsReason } : {}),
           });
           res.writeHead(403, { 'content-type': 'application/json', connection: 'close' });
-          res.end(JSON.stringify({ error: code, message }));
+          res.end(
+            JSON.stringify({
+              error: code,
+              ...(robotsReason ? { robots_reason: robotsReason } : {}),
+              message,
+            }),
+          );
           return;
         }
       }

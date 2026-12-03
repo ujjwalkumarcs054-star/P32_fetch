@@ -244,6 +244,9 @@ export async function safeFetchStatic(
               'robots_disallowed',
               `Domain is on the hard denylist: ${hopHost}`,
               403,
+              undefined,
+              undefined,
+              'denylist',
             );
           }
         } catch (err) {
@@ -339,6 +342,8 @@ export async function safeFetchStatic(
             'blocked_by_site',
             `Target returned status ${response.statusCode} or bot challenge`,
             422,
+            undefined,
+            response.statusCode,
           );
         }
 

@@ -615,7 +615,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       }
 
       expect(exitCode).not.toBe(0);
-      expect(combined).toContain('010_signals_index_day_least.sql');
+      expect(combined).toContain('011_fetch_logs_robots_reason.sql');
       if (secretPw) {
         expect(combined).not.toContain(secretPw);
       }

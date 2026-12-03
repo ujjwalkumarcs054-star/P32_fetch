@@ -75,13 +75,14 @@ async function logFetchAttempt(
     contentHash: string | null;
     textHash: string | null;
     errorCode: string | null;
+    robotsReason?: string | null;
   },
 ): Promise<void> {
   if (!pool) return;
   await pool.query(
     `INSERT INTO "fetch".fetch_logs
-      (id, caller_name, requested_url, final_url, status, mode_used, content_type, bytes, truncated, dns_ms, total_ms, content_hash, text_hash, error_code)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      (id, caller_name, requested_url, final_url, status, mode_used, content_type, bytes, truncated, dns_ms, total_ms, content_hash, text_hash, error_code, robots_reason)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
     [
       entry.id,
       entry.callerName,
@@ -97,6 +98,7 @@ async function logFetchAttempt(
       entry.contentHash,
       entry.textHash,
       entry.errorCode,
+      entry.robotsReason ?? null,
     ],
   );
 }
@@ -480,6 +482,8 @@ export async function registerFetchRoutes(
             : err instanceof TypeError
               ? 400
               : 500;
+        const robotsReason =
+          err instanceof FetchServiceError ? (err.robotsReason ?? null) : null;
         const message = sanitizeErrorMessage(err);
 
         if (err instanceof FetchServiceError && err.retryAfterSeconds !== undefined) {
@@ -488,7 +492,12 @@ export async function registerFetchRoutes(
 
         if (errorCode === 'robots_disallowed' || errorCode === 'rate_limited') {
           request.log.warn(
-            { callerName: caller.callerName, hostname: targetHostname, errorCode },
+            {
+              callerName: caller.callerName,
+              hostname: targetHostname,
+              errorCode,
+              ...(robotsReason ? { robotsReason } : {}),
+            },
             'Fetch blocked by politeness/robots policy',
           );
         }
@@ -508,6 +517,7 @@ export async function registerFetchRoutes(
           contentHash: null,
           textHash: null,
           errorCode,
+          robotsReason,
         });
         recordMemoryLogTotal(caller.callerName, false, 0);
         deps.metrics.recordFetch({
@@ -519,6 +529,7 @@ export async function registerFetchRoutes(
 
         return reply.code(httpStatus).send({
           error: errorCode,
+          ...(robotsReason ? { robots_reason: robotsReason } : {}),
           message,
         });
       }

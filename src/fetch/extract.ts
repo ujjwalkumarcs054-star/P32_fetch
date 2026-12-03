@@ -14,22 +14,42 @@ export type FetchErrorCode =
   | 'pool_busy'
   | 'render_failed';
 
+export const ROBOTS_BLOCK_REASONS = [
+  'disallow_user_agent',
+  'disallow_wildcard',
+  'denylist',
+  'robots_http_401_403',
+  'robots_http_429',
+  'robots_http_5xx',
+  'robots_http_other',
+  'robots_timeout',
+  'robots_connection_error',
+] as const;
+
+export type RobotsBlockReason = (typeof ROBOTS_BLOCK_REASONS)[number];
+
 export class FetchServiceError extends Error {
   readonly code: FetchErrorCode;
   readonly httpStatus: number;
   readonly retryAfterSeconds: number | undefined;
+  readonly upstreamStatus: number | undefined;
+  readonly robotsReason: RobotsBlockReason | undefined;
 
   constructor(
     code: FetchErrorCode,
     message: string,
     httpStatus = 400,
     retryAfterSeconds?: number,
+    upstreamStatus?: number,
+    robotsReason?: RobotsBlockReason,
   ) {
     super(message);
     this.name = 'FetchServiceError';
     this.code = code;
     this.httpStatus = httpStatus;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.upstreamStatus = upstreamStatus;
+    this.robotsReason = robotsReason;
   }
 }
 
