@@ -510,7 +510,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       }
 
       expect(exitCode).not.toBe(0);
-      expect(combined).toContain('007_reclassify_vehicles.sql');
+      expect(combined).toContain('008_collector_permanent_failures.sql');
       if (secretPw) {
         expect(combined).not.toContain(secretPw);
       }

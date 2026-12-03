@@ -25,7 +25,14 @@ import {
   type TokenStore,
 } from './shared/auth.js';
 import { createPool, healthCheckDb, verifyLatestMigration } from './shared/db.js';
-import { MetricsRegistry } from './shared/metrics.js';
+import {
+  ALLOWED_COLLECTOR_RUN_TYPES,
+  ALLOWED_COLLECTOR_STATUSES,
+  type CollectorMetricRunType,
+  type CollectorMetricsSnapshot,
+  type CollectorMetricStatus,
+  MetricsRegistry,
+} from './shared/metrics.js';
 import { sanitizeErrorMessage } from './shared/sanitize.js';
 
 export interface BuildServerOptions {
@@ -42,6 +49,71 @@ export interface BuildServerOptions {
   usageLimiter?: UsageLimiter;
   snapshotStore?: SnapshotStore;
   metrics?: MetricsRegistry;
+}
+
+async function readCollectorMetricsSnapshot(
+  signalsRoPool: Pool | null | undefined,
+): Promise<CollectorMetricsSnapshot | undefined> {
+  if (!signalsRoPool) {
+    return undefined;
+  }
+  try {
+    const latestRes = await signalsRoPool.query<{ status: string }>(
+      `SELECT status FROM "signals".collector_status_v ORDER BY ran_at DESC, id DESC LIMIT 1`,
+    );
+    const latestStatus = latestRes.rows[0]?.status;
+    const lastRunOk: 0 | 1 =
+      latestStatus === 'ok' || latestStatus === 'skipped_404' ? 1 : 0;
+
+    const lastSuccessRes = await signalsRoPool.query<{ ts_sec: string }>(
+      `SELECT COALESCE(FLOOR(EXTRACT(EPOCH FROM MAX(ran_at))), 0)::bigint::text AS ts_sec
+       FROM "signals".collector_status_v
+       WHERE status IN ('ok', 'skipped_404')`,
+    );
+    const lastSuccessTimestampSeconds = Number.parseInt(
+      lastSuccessRes.rows[0]?.ts_sec ?? '0',
+      10,
+    );
+
+    const groupedRes = await signalsRoPool.query<{
+      run_type: string;
+      status: string;
+      cnt: string;
+    }>(
+      `SELECT run_type, status, COUNT(*)::bigint::text AS cnt
+       FROM "signals".collector_status_v
+       GROUP BY run_type, status`,
+    );
+    const runTypeAllow = new Set<string>(ALLOWED_COLLECTOR_RUN_TYPES);
+    const statusAllow = new Set<string>(ALLOWED_COLLECTOR_STATUSES);
+    const runsByTypeAndStatus: CollectorMetricsSnapshot['runsByTypeAndStatus'] = [];
+    for (const row of groupedRes.rows) {
+      if (runTypeAllow.has(row.run_type) && statusAllow.has(row.status)) {
+        runsByTypeAndStatus.push({
+          runType: row.run_type as CollectorMetricRunType,
+          status: row.status as CollectorMetricStatus,
+          count: Number.parseInt(row.cnt, 10) || 0,
+        });
+      }
+    }
+
+    const permRes = await signalsRoPool.query<{ cnt: string }>(
+      `SELECT COUNT(*)::bigint::text AS cnt FROM "signals".collector_permanent_failures_v`,
+    );
+    const permanentFailures = Number.parseInt(permRes.rows[0]?.cnt ?? '0', 10) || 0;
+
+    return {
+      lastRunOk,
+      lastSuccessTimestampSeconds: Number.isFinite(lastSuccessTimestampSeconds)
+        ? lastSuccessTimestampSeconds
+        : 0,
+      runsByTypeAndStatus,
+      permanentFailures,
+    };
+  } catch (err) {
+    console.warn(`Unable to query collector metrics snapshot: ${sanitizeErrorMessage(err)}`);
+    return undefined;
+  }
 }
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
@@ -125,10 +197,11 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
         message: 'Valid Bearer token required',
       });
     }
+    const collectorSnapshot = await readCollectorMetricsSnapshot(options.signalsRoPool);
     return reply
       .code(200)
       .type('text/plain; version=0.0.4; charset=utf-8')
-      .send(metrics.renderPrometheus(browserPool.getStats()));
+      .send(metrics.renderPrometheus(browserPool.getStats(), collectorSnapshot));
   });
 
   await registerFetchRoutes(app, {

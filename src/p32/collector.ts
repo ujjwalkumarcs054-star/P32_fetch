@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import { hasNonOrphanFiling, storeParsedFormD } from './dedupe.js';
 import {
+  EdgarClientError,
   parseDailyFormIndexStrict,
   type DailyIndexEntry,
   type EdgarClient,
@@ -11,6 +12,8 @@ import { parseFormDXml } from './parser.js';
 
 export const COLLECTOR_ADVISORY_LOCK_ID = 70320002;
 export const WEEKLY_MAX_DELETE_RATIO = 0.05; // Abort if > 5% of in-window filings would be flagged
+export const PERMANENT_FAILURE_MAX_ATTEMPTS = 3;
+export const CONSECUTIVE_403_ABORT_THRESHOLD = 3;
 
 export interface DayIndexCount {
   day: string;
@@ -39,6 +42,7 @@ export interface CollectDayReport {
   parsed: number;
   failed: number;
   skippedExisting: number;
+  skippedPermanentFailure?: number;
   insertedNew: number;
   insertedAmendment: number;
   promotedOrphanRoot: number;
@@ -47,16 +51,21 @@ export interface CollectDayReport {
 
 export interface CollectRunResult {
   exitedDueToLock: boolean;
+  aborted?: boolean;
+  abortReason?: string | null;
   message: string;
   days: CollectDayReport[];
   totalFailed: number;
+  permanentFailuresMarked?: number;
 }
 
 export interface IndexDbComparison {
   matched: boolean;
   indexCount: number;
   dbCount: number;
+  permanentFailureCount: number;
   missingAccessions: string[];
+  permanentFailureAccessions: string[];
   extraDbAccessions: string[];
 }
 
@@ -184,9 +193,61 @@ export async function countDailyIndexes(
   };
 }
 
+async function getPermanentFailureSet(pool: Pool, accessions: string[]): Promise<Set<string>> {
+  if (accessions.length === 0) return new Set();
+  const res = await pool.query<{ accession_no: string }>(
+    `SELECT accession_no
+     FROM "signals".collector_filing_failures
+     WHERE permanent_failure = true
+       AND accession_no = ANY($1::text[])`,
+    [accessions],
+  );
+  return new Set(res.rows.map((r) => r.accession_no));
+}
+
+async function recordFilingFailureAttempt(
+  pool: Pool,
+  params: { accessionNo: string; day: string; lastStatus: string; error: unknown },
+): Promise<{ attemptCount: number; permanentFailure: boolean }> {
+  const safeErr = sanitizeErrorMessage(params.error).slice(0, 500);
+  const res = await pool.query<{ attempt_count: number; permanent_failure: boolean }>(
+    `INSERT INTO "signals".collector_filing_failures
+       (accession_no, day, attempt_count, permanent_failure, last_status, last_error, first_failed_at, last_failed_at)
+     VALUES ($1, $2::date, 1, $3, $4, $5, now(), now())
+     ON CONFLICT (accession_no) DO UPDATE SET
+       day = EXCLUDED.day,
+       attempt_count = "signals".collector_filing_failures.attempt_count + 1,
+       permanent_failure = ("signals".collector_filing_failures.attempt_count + 1 >= $6),
+       last_status = EXCLUDED.last_status,
+       last_error = EXCLUDED.last_error,
+       last_failed_at = now()
+     RETURNING attempt_count, permanent_failure`,
+    [
+      params.accessionNo,
+      params.day,
+      1 >= PERMANENT_FAILURE_MAX_ATTEMPTS,
+      params.lastStatus,
+      safeErr,
+      PERMANENT_FAILURE_MAX_ATTEMPTS,
+    ],
+  );
+  return {
+    attemptCount: res.rows[0]?.attempt_count ?? 1,
+    permanentFailure: res.rows[0]?.permanent_failure ?? false,
+  };
+}
+
+async function clearFilingFailureHistory(pool: Pool, accessionNo: string): Promise<void> {
+  await pool.query(
+    `DELETE FROM "signals".collector_filing_failures WHERE accession_no = $1`,
+    [accessionNo],
+  );
+}
+
 /**
- * Verifies Postgres signals.funding_events row counts against expected daily index counts.
- * Reports any missing accessions as matched=false (never silently passes on partial failure).
+ * Verifies Postgres signals.funding_events row counts against expected daily index counts,
+ * reporting permanently failed accessions (3+ failed attempts) separately so they do not
+ * create recurring false mismatches.
  */
 export async function verifyIndexVsDbCounts(
   pool: Pool,
@@ -203,16 +264,92 @@ export async function verifyIndexVsDbCounts(
   );
 
   const dbSet = new Set(dbRes.rows.map((r) => r.accession_no));
-  const missingAccessions = [...expectedSet].filter((acc) => !dbSet.has(acc));
+  const rawMissing = [...expectedSet].filter((acc) => !dbSet.has(acc));
+  const permSet = await getPermanentFailureSet(pool, rawMissing);
+  const permanentFailureAccessions = rawMissing.filter((acc) => permSet.has(acc));
+  const missingAccessions = rawMissing.filter((acc) => !permSet.has(acc));
   const extraDbAccessions = [...dbSet].filter((acc) => !expectedSet.has(acc));
 
   return {
-    matched: missingAccessions.length === 0 && expectedSet.size === dbSet.size,
+    matched:
+      missingAccessions.length === 0 &&
+      expectedSet.size === dbSet.size + permanentFailureAccessions.length,
     indexCount: expectedSet.size,
     dbCount: dbSet.size,
+    permanentFailureCount: permanentFailureAccessions.length,
     missingAccessions,
+    permanentFailureAccessions,
     extraDbAccessions,
   };
+}
+
+async function processSingleFiling(deps: {
+  pool: Pool;
+  client: EdgarClient;
+  day: string;
+  entry: DailyIndexEntry;
+  logWarning?: ((msg: string) => void) | undefined;
+}): Promise<{
+  status: 'ok' | 'failed' | 'aborted_403';
+  outcome?: 'inserted_new' | 'inserted_amendment' | 'promoted_orphan_root' | 'already_exists';
+  markedPermanent?: boolean;
+  abortReason?: string;
+}> {
+  try {
+    const xmlRes = await deps.client.fetchFormDXml(deps.entry);
+    const parsedForm = parseFormDXml(xmlRes.rawXml);
+
+    if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
+      deps.logWarning(
+        `Form D ${deps.entry.accessionNo} contained unmapped tags: ${parsedForm.unknownElements.join(', ')}`,
+      );
+    }
+
+    const dedupeRes = await storeParsedFormD(deps.pool, {
+      accessionNo: deps.entry.accessionNo,
+      filedDate: deps.entry.dateFiled || deps.day,
+      rawXml: xmlRes.rawXml,
+      sourceUrl: xmlRes.url,
+      parsed: parsedForm,
+    });
+
+    await clearFilingFailureHistory(deps.pool, deps.entry.accessionNo);
+    return { status: 'ok', outcome: dedupeRes.outcome };
+  } catch (err) {
+    const safeMsg = sanitizeErrorMessage(err);
+    const isSec403Abort =
+      deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
+      (err instanceof EdgarClientError && err.httpStatus === 403 && /3 consecutive/i.test(err.message));
+
+    if (isSec403Abort) {
+      return { status: 'aborted_403', abortReason: safeMsg };
+    }
+
+    const isRateLimited = err instanceof EdgarClientError && err.code === 'sec_rate_limited';
+    let markedPermanent = false;
+    if (!isRateLimited) {
+      const lastStatus =
+        err instanceof EdgarClientError && err.httpStatus
+          ? `http_${err.httpStatus}`
+          : err instanceof Error
+            ? err.name
+            : 'error';
+      const rec = await recordFilingFailureAttempt(deps.pool, {
+        accessionNo: deps.entry.accessionNo,
+        day: deps.day,
+        lastStatus,
+        error: safeMsg,
+      });
+      markedPermanent = rec.permanentFailure;
+    }
+
+    if (deps.logWarning) {
+      deps.logWarning(
+        `Form D ${deps.entry.accessionNo} failed${markedPermanent ? ' (marked permanent_failure)' : ''}: ${safeMsg}`,
+      );
+    }
+    return { status: 'failed', markedPermanent };
+  }
 }
 
 /**
@@ -229,19 +366,72 @@ export async function collectDays(deps: {
   if (!lockClient) {
     return {
       exitedDueToLock: true,
+      aborted: false,
+      abortReason: null,
       message: 'Another P32 collector run holds the advisory lock; exiting cleanly with zero writes.',
       days: [],
       totalFailed: 0,
+      permanentFailuresMarked: 0,
     };
   }
 
+  deps.client.resetConsecutive403Count();
   const dayReports: CollectDayReport[] = [];
   let totalFailed = 0;
+  let permanentFailuresMarked = 0;
 
   try {
     for (const day of deps.days) {
       const start = performance.now();
-      const idxResult = await deps.client.fetchDailyIndex(day);
+      let idxResult;
+      try {
+        idxResult = await deps.client.fetchDailyIndex(day);
+      } catch (err) {
+        const reason = sanitizeErrorMessage(err);
+        const durationMs = Math.round(performance.now() - start);
+        const is403Abort =
+          deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
+          (err instanceof EdgarClientError && err.httpStatus === 403);
+        const status = is403Abort ? 'aborted' : 'partial_failure';
+        await recordCollectorRun(deps.pool, {
+          day,
+          runType: 'daily',
+          status,
+          rowsByType: { aborted: status === 'aborted', abort_reason: reason },
+          fetched: 0,
+          parsed: 0,
+          failed: 1,
+          durationMs,
+          errorSummary: reason,
+        });
+        if (is403Abort) {
+          return {
+            exitedDueToLock: false,
+            aborted: true,
+            abortReason: reason,
+            message: reason,
+            days: dayReports,
+            totalFailed: totalFailed + 1,
+            permanentFailuresMarked,
+          };
+        }
+        totalFailed += 1;
+        dayReports.push({
+          day,
+          skipped404: false,
+          indexTotal: 0,
+          fetched: 0,
+          parsed: 0,
+          failed: 1,
+          skippedExisting: 0,
+          skippedPermanentFailure: 0,
+          insertedNew: 0,
+          insertedAmendment: 0,
+          promotedOrphanRoot: 0,
+          durationMs,
+        });
+        continue;
+      }
 
       if (idxResult.skipped) {
         const durationMs = Math.round(performance.now() - start);
@@ -263,6 +453,7 @@ export async function collectDays(deps: {
           parsed: 0,
           failed: 0,
           skippedExisting: 0,
+          skippedPermanentFailure: 0,
           insertedNew: 0,
           insertedAmendment: 0,
           promotedOrphanRoot: 0,
@@ -279,60 +470,117 @@ export async function collectDays(deps: {
 
       const dCount = orderedEntries.filter((e) => e.formType === 'D').length;
       const daCount = orderedEntries.length - dCount;
+      const permanentSet = await getPermanentFailureSet(
+        deps.pool,
+        orderedEntries.map((e) => e.accessionNo),
+      );
+
       let fetched = 0;
       let parsed = 0;
       let failed = 0;
       let skippedExisting = 0;
+      let skippedPermanentFailure = 0;
       let insertedNew = 0;
       let insertedAmendment = 0;
       let promotedOrphanRoot = 0;
+      let aborted403Reason: string | null = null;
 
       for (const entry of orderedEntries) {
-        try {
-          if (await hasNonOrphanFiling(deps.pool, entry.accessionNo)) {
-            skippedExisting += 1;
-            continue;
-          }
+        if (await hasNonOrphanFiling(deps.pool, entry.accessionNo)) {
+          skippedExisting += 1;
+          continue;
+        }
+        if (permanentSet.has(entry.accessionNo)) {
+          skippedPermanentFailure += 1;
+          continue;
+        }
 
-          const xmlRes = await deps.client.fetchFormDXml(entry);
-          fetched += 1;
+        const res = await processSingleFiling({
+          pool: deps.pool,
+          client: deps.client,
+          day,
+          entry,
+          logWarning: deps.logWarning,
+        });
 
-          const parsedForm = parseFormDXml(xmlRes.rawXml);
-          parsed += 1;
-
-          // Privacy guard: log only tag names if unknown elements exist, never XML or names.
-          if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
-            deps.logWarning(
-              `Form D ${entry.accessionNo} contained unmapped tags: ${parsedForm.unknownElements.join(', ')}`,
-            );
-          }
-
-          const dedupeRes = await storeParsedFormD(deps.pool, {
-            accessionNo: entry.accessionNo,
-            filedDate: entry.dateFiled || day,
-            rawXml: xmlRes.rawXml,
-            sourceUrl: xmlRes.url,
-            parsed: parsedForm,
-          });
-
-          if (dedupeRes.outcome === 'inserted_new') insertedNew += 1;
-          else if (dedupeRes.outcome === 'inserted_amendment') insertedAmendment += 1;
-          else if (dedupeRes.outcome === 'promoted_orphan_root') promotedOrphanRoot += 1;
-        } catch (err) {
+        if (res.status === 'aborted_403') {
           failed += 1;
           totalFailed += 1;
-          if (deps.logWarning) {
-            deps.logWarning(`Form D ${entry.accessionNo} failed: ${sanitizeErrorMessage(err)}`);
-          }
+          aborted403Reason = res.abortReason ?? 'SEC returned 3 consecutive HTTP 403 responses; aborting run';
+          break;
         }
+
+        if (res.status === 'failed') {
+          failed += 1;
+          totalFailed += 1;
+          if (res.markedPermanent) {
+            permanentFailuresMarked += 1;
+          }
+          continue;
+        }
+
+        fetched += 1;
+        parsed += 1;
+        if (res.outcome === 'inserted_new') insertedNew += 1;
+        else if (res.outcome === 'inserted_amendment') insertedAmendment += 1;
+        else if (res.outcome === 'promoted_orphan_root') promotedOrphanRoot += 1;
       }
 
       const durationMs = Math.round(performance.now() - start);
+      if (aborted403Reason) {
+        await recordCollectorRun(deps.pool, {
+          day,
+          runType: 'daily',
+          status: 'aborted',
+          rowsByType: {
+            D: dCount,
+            'D/A': daCount,
+            skipped_existing: skippedExisting,
+            skipped_permanent_failure: skippedPermanentFailure,
+            aborted: true,
+            abort_reason: aborted403Reason,
+          },
+          fetched,
+          parsed,
+          failed,
+          durationMs,
+          errorSummary: aborted403Reason,
+        });
+        dayReports.push({
+          day,
+          skipped404: false,
+          indexTotal: orderedEntries.length,
+          fetched,
+          parsed,
+          failed,
+          skippedExisting,
+          skippedPermanentFailure,
+          insertedNew,
+          insertedAmendment,
+          promotedOrphanRoot,
+          durationMs,
+        });
+        return {
+          exitedDueToLock: false,
+          aborted: true,
+          abortReason: aborted403Reason,
+          message: aborted403Reason,
+          days: dayReports,
+          totalFailed,
+          permanentFailuresMarked,
+        };
+      }
+
       await recordCollectorRun(deps.pool, {
         day,
         runType: 'daily',
         status: failed > 0 ? 'partial_failure' : 'ok',
-        rowsByType: { D: dCount, 'D/A': daCount, skipped_existing: skippedExisting },
+        rowsByType: {
+          D: dCount,
+          'D/A': daCount,
+          skipped_existing: skippedExisting,
+          skipped_permanent_failure: skippedPermanentFailure,
+        },
         fetched,
         parsed,
         failed,
@@ -348,6 +596,7 @@ export async function collectDays(deps: {
         parsed,
         failed,
         skippedExisting,
+        skippedPermanentFailure,
         insertedNew,
         insertedAmendment,
         promotedOrphanRoot,
@@ -357,9 +606,12 @@ export async function collectDays(deps: {
 
     return {
       exitedDueToLock: false,
+      aborted: false,
+      abortReason: null,
       message: 'Collector run completed.',
       days: dayReports,
       totalFailed,
+      permanentFailuresMarked,
     };
   } finally {
     await releaseCollectorSessionLock(lockClient);
@@ -394,6 +646,7 @@ export async function reconcileWeeklyIndex(deps: {
     };
   }
 
+  deps.client.resetConsecutive403Count();
   const start = performance.now();
   const maxDeleteRatio = deps.maxDeleteRatio ?? WEEKLY_MAX_DELETE_RATIO;
 
@@ -552,6 +805,8 @@ export interface BackfillDayReport {
 
 export interface BackfillRunResult {
   exitedDueToLock: boolean;
+  aborted?: boolean;
+  abortReason?: string | null;
   message: string;
   days: BackfillDayReport[];
   totalFailed: number;
@@ -607,6 +862,7 @@ export async function runBackfill(deps: {
     };
   }
 
+  deps.client.resetConsecutive403Count();
   const reports: BackfillDayReport[] = [];
   let totalFailed = 0;
 
@@ -650,6 +906,10 @@ export async function runBackfill(deps: {
       }
 
       const missingSet = new Set(preCmp.missingAccessions);
+      const permanentSet = await getPermanentFailureSet(
+        deps.pool,
+        orderedEntries.map((e) => e.accessionNo),
+      );
       let fetched = 0;
       let parsed = 0;
       let failed = 0;
@@ -659,33 +919,58 @@ export async function runBackfill(deps: {
       for (const entry of orderedEntries) {
         if (entry.formType === 'D') dCount += 1;
         else daCount += 1;
-        if (!missingSet.has(entry.accessionNo)) {
+        if (!missingSet.has(entry.accessionNo) || permanentSet.has(entry.accessionNo)) {
           continue;
         }
-        try {
-          const xmlRes = await deps.client.fetchFormDXml(entry);
-          fetched += 1;
-          const parsedForm = parseFormDXml(xmlRes.rawXml);
-          parsed += 1;
-          if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
-            deps.logWarning(
-              `Form D ${entry.accessionNo} contained unmapped tags: ${parsedForm.unknownElements.join(', ')}`,
-            );
-          }
-          await storeParsedFormD(deps.pool, {
-            accessionNo: entry.accessionNo,
-            filedDate: entry.dateFiled || day,
-            rawXml: xmlRes.rawXml,
-            sourceUrl: xmlRes.url,
-            parsed: parsedForm,
-          });
-        } catch (err) {
+        const res = await processSingleFiling({
+          pool: deps.pool,
+          client: deps.client,
+          day,
+          entry,
+          logWarning: deps.logWarning,
+        });
+        if (res.status === 'aborted_403') {
           failed += 1;
           totalFailed += 1;
-          if (deps.logWarning) {
-            deps.logWarning(`Backfill ${entry.accessionNo} failed: ${sanitizeErrorMessage(err)}`);
-          }
+          const durationMs = Math.round(performance.now() - start);
+          const reason = res.abortReason ?? 'SEC returned 3 consecutive HTTP 403 responses; aborting backfill';
+          await recordCollectorRun(deps.pool, {
+            day,
+            runType: 'backfill',
+            status: 'aborted',
+            rowsByType: { D: dCount, 'D/A': daCount, aborted: true, abort_reason: reason },
+            fetched,
+            parsed,
+            failed,
+            durationMs,
+            errorSummary: reason,
+          });
+          reports.push({
+            day,
+            status: 'partial_failure',
+            indexCount: preCmp.indexCount,
+            dbCountBefore: preCmp.dbCount,
+            fetched,
+            parsed,
+            failed,
+            durationMs,
+          });
+          return {
+            exitedDueToLock: false,
+            aborted: true,
+            abortReason: reason,
+            message: reason,
+            days: reports,
+            totalFailed,
+          };
         }
+        if (res.status === 'failed') {
+          failed += 1;
+          totalFailed += 1;
+          continue;
+        }
+        fetched += 1;
+        parsed += 1;
       }
 
       const durationMs = Math.round(performance.now() - start);

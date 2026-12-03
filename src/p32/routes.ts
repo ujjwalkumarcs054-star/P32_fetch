@@ -545,8 +545,32 @@ export async function registerP32Routes(
           error_summary: r.error_summary ? sanitizeErrorMessage(r.error_summary) : null,
         }));
 
+        const permCountRes = await deps.signalsRoPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM "signals".collector_permanent_failures_v`,
+        );
+        const permListRes = await deps.signalsRoPool.query<{
+          accession_no: string;
+          day: string;
+          attempt_count: number;
+          last_status: string | null;
+          last_error: string | null;
+          last_failed_at: string;
+        }>(
+          `SELECT accession_no, day::text AS day, attempt_count, last_status, last_error, last_failed_at
+           FROM "signals".collector_permanent_failures_v
+           ORDER BY last_failed_at DESC
+           LIMIT 20`,
+        );
+
+        const permanentFailures = permListRes.rows.map((r) => ({
+          ...r,
+          last_error: r.last_error ? sanitizeErrorMessage(r.last_error) : null,
+        }));
+
         return reply.code(200).send({
           recent_runs: runs,
+          permanent_failure_count: Number.parseInt(permCountRes.rows[0]?.cnt ?? '0', 10),
+          recent_permanent_failures: permanentFailures,
         });
       } catch (err) {
         return sendRouteError(reply, err);

@@ -27,6 +27,11 @@ export interface AppConfig {
   domainMinIntervalMs: number;
   robotsCacheTtlMs: number;
   metricsToken: string | null;
+  p32SchedulerEnabled?: boolean;
+  p32SchedulerDailyHourUtc?: number;
+  p32SchedulerWeeklyHourUtc?: number;
+  p32Environment?: string;
+  slackAlertWebhookUrl?: string | null;
 }
 
 export interface MigrationConfig {
@@ -69,6 +74,37 @@ function validatePgIdentifier(raw: string | undefined, fallback: string, name: s
     throw new Error(`Invalid SQL identifier for ${name}`);
   }
   return val;
+}
+
+function parseUtcHour(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 23) {
+    throw new Error(`${name} must be an integer UTC hour between 0 and 23`);
+  }
+  return parsed;
+}
+
+export function validateSlackWebhookUrl(raw: string | undefined | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('SLACK_ALERT_WEBHOOK_URL must be a valid https://hooks.slack.com URL');
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'hooks.slack.com') {
+    throw new Error('SLACK_ALERT_WEBHOOK_URL must use https://hooks.slack.com');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('SLACK_ALERT_WEBHOOK_URL must not contain embedded credentials');
+  }
+  return parsed.toString();
 }
 
 export interface TestDbUrls {
@@ -202,5 +238,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       'ROBOTS_CACHE_TTL_MS',
     ),
     metricsToken: env['METRICS_TOKEN']?.trim() || null,
+    p32SchedulerEnabled: env['P32_SCHEDULER_ENABLED']?.trim().toLowerCase() === 'true',
+    p32SchedulerDailyHourUtc: parseUtcHour(
+      env['P32_SCHEDULER_DAILY_HOUR_UTC'],
+      6,
+      'P32_SCHEDULER_DAILY_HOUR_UTC',
+    ),
+    p32SchedulerWeeklyHourUtc: parseUtcHour(
+      env['P32_SCHEDULER_WEEKLY_HOUR_UTC'],
+      7,
+      'P32_SCHEDULER_WEEKLY_HOUR_UTC',
+    ),
+    p32Environment: (() => {
+      const envLabel = env['P32_ENVIRONMENT']?.trim() || 'dev';
+      if (!/^[A-Za-z0-9._-]{1,32}$/.test(envLabel)) {
+        throw new Error('P32_ENVIRONMENT must match [A-Za-z0-9._-]{1,32}');
+      }
+      return envLabel;
+    })(),
+    slackAlertWebhookUrl: validateSlackWebhookUrl(env['SLACK_ALERT_WEBHOOK_URL']),
   };
 }

@@ -212,7 +212,12 @@ export async function grantRuntimeSchemaPrivileges(
     await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "signals" FROM ${signalsRoIdent}`);
     await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "signals" FROM ${signalsRoIdent}`);
     await client.query(`GRANT USAGE ON SCHEMA "signals" TO ${signalsRoIdent}`);
-    for (const viewName of ['funding_rounds_v', 'funding_events_public_v', 'collector_status_v']) {
+    for (const viewName of [
+      'funding_rounds_v',
+      'funding_events_public_v',
+      'collector_status_v',
+      'collector_permanent_failures_v',
+    ]) {
       const viewExists = await client.query(
         `SELECT 1 FROM information_schema.views WHERE table_schema = 'signals' AND table_name = $1`,
         [viewName],
@@ -237,7 +242,7 @@ export function createPool(connectionString: string): Pool {
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '007_reclassify_vehicles.sql';
+export const LATEST_SCHEMA_MIGRATION = '008_collector_permanent_failures.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,

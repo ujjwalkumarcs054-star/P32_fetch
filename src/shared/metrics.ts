@@ -37,6 +37,28 @@ export interface PoolGaugeSnapshot {
   recycleCount: number;
 }
 
+export const ALLOWED_COLLECTOR_RUN_TYPES = ['daily', 'weekly_reconcile', 'backfill'] as const;
+export const ALLOWED_COLLECTOR_STATUSES = [
+  'ok',
+  'skipped_404',
+  'partial_failure',
+  'aborted',
+] as const;
+
+export type CollectorMetricRunType = (typeof ALLOWED_COLLECTOR_RUN_TYPES)[number];
+export type CollectorMetricStatus = (typeof ALLOWED_COLLECTOR_STATUSES)[number];
+
+export interface CollectorMetricsSnapshot {
+  lastRunOk: 0 | 1;
+  lastSuccessTimestampSeconds: number;
+  runsByTypeAndStatus: Array<{
+    runType: CollectorMetricRunType;
+    status: CollectorMetricStatus;
+    count: number;
+  }>;
+  permanentFailures: number;
+}
+
 /**
  * Low-cardinality Prometheus exposition registry (no external dependencies).
  * Bounded label allowlists prevent URL, hostname, caller, or token cardinality leaks.
@@ -100,7 +122,7 @@ export class MetricsRegistry {
     this.ssrfBlockedTotal.set(layer, (this.ssrfBlockedTotal.get(layer) ?? 0) + 1);
   }
 
-  renderPrometheus(poolStats: PoolGaugeSnapshot): string {
+  renderPrometheus(poolStats: PoolGaugeSnapshot, collectorStats?: CollectorMetricsSnapshot): string {
     const lines: string[] = [];
 
     lines.push('# HELP fetch_requests_total Total fetch requests handled by mode, outcome, and error code.');
@@ -163,6 +185,53 @@ export class MetricsRegistry {
     lines.push('# HELP fetch_process_rss_bytes Node.js process resident set size in bytes.');
     lines.push('# TYPE fetch_process_rss_bytes gauge');
     lines.push(`fetch_process_rss_bytes ${process.memoryUsage().rss}`);
+
+    const collector: CollectorMetricsSnapshot = collectorStats ?? {
+      lastRunOk: 0,
+      lastSuccessTimestampSeconds: 0,
+      runsByTypeAndStatus: [],
+      permanentFailures: 0,
+    };
+
+    lines.push(
+      '# HELP p32_collector_last_run_ok Whether the most recent P32 collector run succeeded (1=ok/skipped_404, 0=failure/aborted/none).',
+    );
+    lines.push('# TYPE p32_collector_last_run_ok gauge');
+    lines.push(`p32_collector_last_run_ok ${collector.lastRunOk}`);
+
+    lines.push(
+      '# HELP p32_collector_last_success_timestamp_seconds Unix epoch seconds of the most recent successful P32 collector run (0 if none).',
+    );
+    lines.push('# TYPE p32_collector_last_success_timestamp_seconds gauge');
+    lines.push(`p32_collector_last_success_timestamp_seconds ${collector.lastSuccessTimestampSeconds}`);
+
+    lines.push(
+      '# HELP p32_collector_runs Stored P32 collector runs grouped by run_type and status.',
+    );
+    lines.push('# TYPE p32_collector_runs gauge');
+    if (collector.runsByTypeAndStatus.length === 0) {
+      lines.push('p32_collector_runs{run_type="daily",status="ok"} 0');
+    } else {
+      const sorted = [...collector.runsByTypeAndStatus].sort(
+        (a, b) => a.runType.localeCompare(b.runType) || a.status.localeCompare(b.status),
+      );
+      const runTypeAllow = new Set<string>(ALLOWED_COLLECTOR_RUN_TYPES);
+      const statusAllow = new Set<string>(ALLOWED_COLLECTOR_STATUSES);
+      for (const item of sorted) {
+        if (!runTypeAllow.has(item.runType) || !statusAllow.has(item.status)) {
+          continue;
+        }
+        lines.push(
+          `p32_collector_runs{run_type="${item.runType}",status="${item.status}"} ${item.count}`,
+        );
+      }
+    }
+
+    lines.push(
+      '# HELP p32_collector_permanent_failures Count of filings marked permanent_failure after 3 failed fetch or parse attempts.',
+    );
+    lines.push('# TYPE p32_collector_permanent_failures gauge');
+    lines.push(`p32_collector_permanent_failures ${collector.permanentFailures}`);
 
     return `${lines.join('\n')}\n`;
   }

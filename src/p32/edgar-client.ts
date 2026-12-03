@@ -26,6 +26,7 @@ export class EdgarClientError extends Error {
   constructor(
     public readonly code: EdgarErrorCode,
     message: string,
+    public readonly httpStatus?: number,
   ) {
     super(message);
     this.name = 'EdgarClientError';
@@ -516,6 +517,15 @@ export class EdgarClient {
   private readonly rateGate: SecRateGate;
   private readonly dispatcher?: Dispatcher;
   private readonly ownedAgent?: Agent;
+  private consecutive403Count = 0;
+
+  resetConsecutive403Count(): void {
+    this.consecutive403Count = 0;
+  }
+
+  getConsecutive403Count(): number {
+    return this.consecutive403Count;
+  }
 
   constructor(options: EdgarClientOptions) {
     this.userAgent = validateSecUserAgent(options.secUserAgent);
@@ -659,13 +669,26 @@ export class EdgarClient {
         }
 
         if (response.status === 404 && opts?.allowNotFound) {
+          this.consecutive403Count = 0;
           await response.body?.cancel();
           return { status: 404, finalUrl: currentUrl, body: '' };
         }
 
         if (response.status === 403 || response.status === 429) {
           await response.body?.cancel();
+          if (response.status === 403) {
+            this.consecutive403Count += 1;
+          } else {
+            this.consecutive403Count = 0;
+          }
           await this.rateGate.triggerPause(this.pauseOnBlockMs);
+          if (response.status === 403 && this.consecutive403Count >= 3) {
+            throw new EdgarClientError(
+              'sec_rate_limited',
+              'SEC returned 3 consecutive HTTP 403 responses; aborting run',
+              403,
+            );
+          }
           if (attempt < this.maxRetries) {
             attempt += 1;
             continue;
@@ -673,10 +696,12 @@ export class EdgarClient {
           throw new EdgarClientError(
             'sec_rate_limited',
             `SEC returned HTTP ${response.status}; paused 10 minutes and exhausted retries`,
+            response.status,
           );
         }
 
         if (response.status >= 500) {
+          this.consecutive403Count = 0;
           await response.body?.cancel();
           if (attempt < this.maxRetries) {
             attempt += 1;
@@ -687,14 +712,21 @@ export class EdgarClient {
           throw new EdgarClientError(
             'sec_fetch_failed',
             `SEC upstream error HTTP ${response.status}`,
+            response.status,
           );
         }
 
         if (response.status < 200 || response.status >= 300) {
+          this.consecutive403Count = 0;
           await response.body?.cancel();
-          throw new EdgarClientError('sec_fetch_failed', `Unexpected SEC status ${response.status}`);
+          throw new EdgarClientError(
+            'sec_fetch_failed',
+            `Unexpected SEC status ${response.status}`,
+            response.status,
+          );
         }
 
+        this.consecutive403Count = 0;
         const body = await this.readBodyWithLimit(response);
         return { status: response.status, finalUrl: currentUrl, body };
       } catch (err) {

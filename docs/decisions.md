@@ -179,4 +179,25 @@ Executed **once** via `npx tsx --env-file=.env scripts/live-sec-check.ts` agains
 - **`data.sec.gov/submissions/CIK0002165286.json` (`200 OK`, `1,405` bytes): VERIFIED.** JSON contains string keys `website` (`""`) and `investorWebsite` (`""`) — both `website` and `investorWebsite` fields were empty in the sampled filing, confirming private Form D filers frequently leave SEC submission website fields empty (`empty_string`).
 
 ### Remaining Deferred Items
-- **Weekly rebuild index verification:** Quarterly master/company rebuild index (`master.YYYYMMDD.idx` / full-index) remains unexecuted against live SEC (deferred to Phase 10 / post-approval operational check).
+- **Weekly rebuild index verification:** Quarterly master/company rebuild index (`master.YYYYMMDD.idx` / full-index) remains unexecuted against live SEC (deferred until explicit owner approval for live scheduled runs).
+
+---
+
+## Phase 10 Implementation Notes, Scheduler & Internal Ops Alerting (P32)
+
+- **Disabled by default & Compose isolation (`docker-compose.yml`, `scripts/p32-scheduler.ts`, `src/config.ts`):**
+  - `P32_SCHEDULER_ENABLED` defaults to **`false`** everywhere (config, `.env.example`, Compose). When not `'true'`, `scripts/p32-scheduler.ts` logs one line and exits `0`.
+  - Runs as a dedicated Compose service `p32-scheduler` under **`profiles: ["scheduler"]`** with **`restart: "on-failure:3"`**, so plain `docker compose up` never starts it. Verifies `LATEST_SCHEMA_MIGRATION` (`008_collector_permanent_failures.sql`) before entering the loop.
+  - **SEC collector ONLY (zero company website requests):** `src/p32/scheduler.ts` and `scripts/p32-scheduler.ts` never import or invoke `domain-verify.ts` or `/v1/fetch` (enforced by static import guard test). Domain verification stays a manual command until explicitly approved.
+- **Schedule, catch-up & attempt spacing (`src/p32/scheduler.ts`):**
+  - Daily 3-day SEC collector runs at `P32_SCHEDULER_DAILY_HOUR_UTC` (`6` / `06:00 UTC` default); weekly reconciliation runs on Sunday UTC at `P32_SCHEDULER_WEEKLY_HOUR_UTC` (`7` / `07:00 UTC` default).
+  - **Startup catch-up:** When the last successful daily run (`status IN ('ok', 'skipped_404')`) is older than **24 hours** (or absent), triggers catch-up on startup.
+  - **6-hour attempt spacing:** Never starts a daily run less than **6 hours** after the last daily attempt of any status (`ok`, `skipped_404`, `partial_failure`, or `aborted`), preventing tight restart/retry storms against SEC.
+- **SEC 403 abort & permanent failure tracking (`src/p32/edgar-client.ts`, `src/p32/collector.ts`, `migrations/008_collector_permanent_failures.sql`):**
+  - **3 consecutive HTTP `403` responses** in one run immediately abort the run, record `status = 'aborted'` with a sanitized reason in `"signals".collector_runs`, send one ops alert, and do not retry until the next scheduled window (>= 6h later).
+  - `"signals".collector_filing_failures` (exposed read-only via `"signals".collector_permanent_failures_v` to `signals_ro`) tracks per-accession fetch/parse attempts (`non-rate-limit` failures). After **3 failed attempts**, marks `permanent_failure = true` and skips retrying that accession; `verifyIndexVsDbCounts` reports permanent failures separately (`permanentFailureCount`, `permanentFailureAccessions`) rather than flagging recurring daily mismatches.
+- **Three-layer observability & internal ops alerting (`src/p32/alerts.ts`, `src/shared/metrics.ts`, `src/server.ts`, `src/p32/routes.ts`):**
+  - **1. Run log & API (`collector_runs` / `GET /v1/collector/status`):** Records every run (success, failure, or abort) and exposes `recent_runs`, `permanent_failure_count`, and `recent_permanent_failures`.
+  - **2. Prometheus `/metrics` (behind `METRICS_TOKEN`):** Exposes low-cardinality gauges `p32_collector_last_run_ok`, `p32_collector_last_success_timestamp_seconds`, `p32_collector_runs{run_type,status}` (gauge rather than counter because stored rows can be trimmed by retention), and `p32_collector_permanent_failures`.
+  - **3. Optional Slack internal ops alert (`SLACK_ALERT_WEBHOOK_URL`):** Read in `src/config.ts` only; must be `https://hooks.slack.com/...` with no credentials (`5s` HTTP timeout). Treated as a secret (redacted by `sanitizeErrorMessage`, never logged, failure never fails the run). **This is strictly an internal ops alert for the service operator, never a customer notification.**
+  - **Alert trigger policy:** Alerts fire **at most once per run** only when a daily run throws, aborts, or exceeds **`5%`** failed filings (`> 5%`; smaller partial failures show in `/v1/collector/status` and `/metrics` without paging Slack), on weekly reconciliation abort, or when no daily success occurred in **26 hours** (`SchedulerStaleTracker`). Payload includes only `environment` (`P32_ENVIRONMENT`), `run_type`, `status`, `counts`, and UTC `time` — zero company names, personal names, URLs, or stack traces. Stale alert deduplication is **in-memory**: a process restart resets that state and may emit one extra stale alert if the collector is still overdue.

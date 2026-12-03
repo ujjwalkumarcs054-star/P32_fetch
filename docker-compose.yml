@@ -73,6 +73,28 @@ services:
       MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     command: ["node", "dist/scripts/migrate.js"]
 
+  p32-scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["scheduler"]
+    restart: "on-failure:3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      P32_SCHEDULER_ENABLED: ${P32_SCHEDULER_ENABLED:-false}
+      P32_ENVIRONMENT: ${P32_ENVIRONMENT:-dev}
+      P32_SCHEDULER_DAILY_HOUR_UTC: ${P32_SCHEDULER_DAILY_HOUR_UTC:-6}
+      P32_SCHEDULER_WEEKLY_HOUR_UTC: ${P32_SCHEDULER_WEEKLY_HOUR_UTC:-7}
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+      SEC_MAX_RPS: ${SEC_MAX_RPS:-3}
+      SLACK_ALERT_WEBHOOK_URL: ${SLACK_ALERT_WEBHOOK_URL:-}
+      DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+      SIGNALS_DATABASE_URL: postgres://${SIGNALS_DB_USER:-signals_app}:${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+      SIGNALS_RO_DATABASE_URL: postgres://${SIGNALS_RO_DB_USER:-signals_ro}:${SIGNALS_RO_DB_PASSWORD:?SIGNALS_RO_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+    command: ["node", "dist/scripts/p32-scheduler.js"]
+
 volumes:
   pgdata:
   shots_data:
