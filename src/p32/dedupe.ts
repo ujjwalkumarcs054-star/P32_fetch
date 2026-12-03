@@ -4,7 +4,7 @@ import type { ParsedFormD } from './parser.js';
 export interface FilingIngestInput {
   accessionNo: string;
   filedDate: string;
-  /** Daily index date where the filing was discovered (first index_day preserved if seen again). */
+  /** Daily index date where the filing was discovered (earliest index_day preserved via LEAST). */
   indexDay?: string;
   rawXml: string;
   sourceUrl: string;
@@ -22,11 +22,19 @@ export interface DedupeResult {
   eventId: number | null;
   roundRootAccession: string;
   orphanStubCreated: boolean;
+  promotedOrphanStub: boolean;
 }
 
-export async function hasNonOrphanFiling(pool: Pool, accessionNo: string): Promise<boolean> {
-  const res = await pool.query<{ deleted_in_sec_index: boolean }>(
-    `SELECT deleted_in_sec_index
+export async function hasNonOrphanFiling(
+  pool: Pool,
+  accessionNo: string,
+  indexDay?: string,
+): Promise<boolean> {
+  const res = await pool.query<{
+    deleted_in_sec_index: boolean;
+    index_day: string | null;
+  }>(
+    `SELECT deleted_in_sec_index, index_day::text AS index_day
      FROM "signals".funding_events
      WHERE accession_no = $1 AND NOT orphan_amendment
      LIMIT 1`,
@@ -35,12 +43,26 @@ export async function hasNonOrphanFiling(pool: Pool, accessionNo: string): Promi
   if ((res.rowCount ?? 0) === 0) {
     return false;
   }
-  if (res.rows[0]?.deleted_in_sec_index) {
+  const existing = res.rows[0]!;
+  const needsUnflag = existing.deleted_in_sec_index;
+  const needsEarliestIndexUpdate =
+    Boolean(indexDay) && (existing.index_day === null || indexDay! < existing.index_day);
+
+  if (needsUnflag || needsEarliestIndexUpdate) {
     await pool.query(
       `UPDATE "signals".funding_events
-       SET deleted_in_sec_index = false, deleted_detected_at = NULL
-       WHERE accession_no = $1 AND deleted_in_sec_index = true`,
-      [accessionNo],
+       SET
+         deleted_in_sec_index = false,
+         deleted_detected_at = CASE WHEN deleted_in_sec_index THEN NULL ELSE deleted_detected_at END,
+         index_day = COALESCE(LEAST(index_day, $2::date), index_day, $2::date)
+       WHERE accession_no = $1
+         AND NOT orphan_amendment
+         AND (
+           deleted_in_sec_index = true
+           OR index_day IS NULL
+           OR ($2::date IS NOT NULL AND index_day > $2::date)
+         )`,
+      [accessionNo, indexDay ?? null],
     );
   }
   return true;
@@ -49,13 +71,12 @@ export async function hasNonOrphanFiling(pool: Pool, accessionNo: string): Promi
 async function resolveRoundRootForAmendment(
   client: PoolClient,
   input: FilingIngestInput,
-): Promise<{ roundRootAccession: string; orphanStubCreated: boolean; isOrphanSelf: boolean }> {
+): Promise<{ roundRootAccession: string; orphanStubCreated: boolean }> {
   const prevAcc = input.parsed.previousAccessionNo?.trim() || null;
-  if (!prevAcc) {
+  if (!prevAcc || prevAcc === input.accessionNo) {
     return {
       roundRootAccession: input.accessionNo,
       orphanStubCreated: false,
-      isOrphanSelf: true,
     };
   }
 
@@ -70,12 +91,11 @@ async function resolveRoundRootForAmendment(
     return {
       roundRootAccession: prevRes.rows[0].round_root_accession,
       orphanStubCreated: false,
-      isOrphanSelf: false,
     };
   }
 
-  // Parent root D has not been seen yet (or predates backfill): create an explicit orphan stub
-  // that never counts as a new event and is promoted cleanly if the root D arrives later.
+  // Parent root (or prior D/A in a chain) has not been seen yet: create an orphan stub
+  // that never counts as a real event and is promoted cleanly when the real filing arrives.
   const stubRes = await client.query(
     `INSERT INTO "signals".funding_events (
        accession_no, form_type, filed_date, cik, company_name, normalized_name,
@@ -98,8 +118,33 @@ async function resolveRoundRootForAmendment(
   return {
     roundRootAccession: prevAcc,
     orphanStubCreated: (stubRes.rowCount ?? 0) > 0,
-    isOrphanSelf: false,
   };
+}
+
+async function relinkOrphanChainRoot(
+  client: PoolClient,
+  promotedAccessionNo: string,
+  newRootAccessionNo: string,
+): Promise<void> {
+  await client.query(
+    `WITH RECURSIVE chain AS (
+       SELECT accession_no
+       FROM "signals".funding_events
+       WHERE round_root_accession = $1
+          OR previous_accession_no = $1
+       UNION
+       SELECT fe.accession_no
+       FROM "signals".funding_events fe
+       JOIN chain c ON fe.previous_accession_no = c.accession_no
+     )
+     UPDATE "signals".funding_events fe
+     SET round_root_accession = $2
+     FROM chain c
+     WHERE fe.accession_no = c.accession_no
+       AND fe.accession_no <> $1
+       AND fe.round_root_accession IS DISTINCT FROM $2`,
+    [promotedAccessionNo, newRootAccessionNo],
+  );
 }
 
 async function insertRelatedPersons(
@@ -134,117 +179,20 @@ export async function storeParsedFormD(
     const { parsed } = input;
     const effectiveIndexDay = input.indexDay ?? input.filedDate;
     const isAmendmentRow = parsed.formType === 'D/A' || parsed.isAmendment;
+    const formTypeValue: 'D' | 'D/A' = isAmendmentRow ? 'D/A' : 'D';
 
-    if (!isAmendmentRow) {
-      const upsertRes = await client.query<{ id: number; inserted_fresh: boolean }>(
-        `INSERT INTO "signals".funding_events (
-           accession_no, form_type, filed_date, index_day, cik, company_name, normalized_name,
-           entity_type, jurisdiction_inc, year_inc, hq_city, hq_state_or_country,
-           industry_group, is_fund, looks_like_vehicle, revenue_range, exemptions,
-           date_first_sale, offering_amount, offering_indefinite, amount_sold,
-           investor_count, is_amendment, previous_accession_no, round_root_accession,
-           orphan_amendment, deleted_in_sec_index, deleted_detected_at, raw_xml, source_url
-         )
-         VALUES (
-           $1, 'D', $2::date, $23::date, $3, $4, $5,
-           $6, $7, $8, $9, $10,
-           $11, $12, $13, $14, $15::text[],
-           $16::date, $17, $18, $19,
-           $20, false, NULL, $1,
-           false, false, NULL, $21, $22
-         )
-         ON CONFLICT (accession_no) DO UPDATE SET
-           filed_date = EXCLUDED.filed_date,
-           index_day = COALESCE("signals".funding_events.index_day, EXCLUDED.index_day),
-           cik = EXCLUDED.cik,
-           company_name = EXCLUDED.company_name,
-           normalized_name = EXCLUDED.normalized_name,
-           entity_type = EXCLUDED.entity_type,
-           jurisdiction_inc = EXCLUDED.jurisdiction_inc,
-           year_inc = EXCLUDED.year_inc,
-           hq_city = EXCLUDED.hq_city,
-           hq_state_or_country = EXCLUDED.hq_state_or_country,
-           industry_group = EXCLUDED.industry_group,
-           is_fund = EXCLUDED.is_fund,
-           looks_like_vehicle = EXCLUDED.looks_like_vehicle,
-           revenue_range = EXCLUDED.revenue_range,
-           exemptions = EXCLUDED.exemptions,
-           date_first_sale = EXCLUDED.date_first_sale,
-           offering_amount = EXCLUDED.offering_amount,
-           offering_indefinite = EXCLUDED.offering_indefinite,
-           amount_sold = EXCLUDED.amount_sold,
-           investor_count = EXCLUDED.investor_count,
-           orphan_amendment = false,
-           deleted_in_sec_index = false,
-           deleted_detected_at = NULL,
-           raw_xml = EXCLUDED.raw_xml,
-           source_url = EXCLUDED.source_url
-         WHERE "signals".funding_events.orphan_amendment = true
-         RETURNING id, (xmax = 0) AS inserted_fresh`,
-        [
-          input.accessionNo,
-          input.filedDate,
-          parsed.cik,
-          parsed.companyName,
-          parsed.normalizedName,
-          parsed.entityType,
-          parsed.jurisdictionInc,
-          parsed.yearInc,
-          parsed.hqCity,
-          parsed.hqStateOrCountry,
-          parsed.industryGroup,
-          parsed.isFund,
-          parsed.looksLikeVehicle,
-          parsed.revenueRange,
-          parsed.exemptions,
-          parsed.dateFirstSale,
-          parsed.offeringAmount,
-          parsed.offeringIndefinite,
-          parsed.amountSold,
-          parsed.investorCount,
-          input.rawXml,
-          input.sourceUrl,
-          effectiveIndexDay,
-        ],
-      );
+    let roundRootAccession = input.accessionNo;
+    let orphanStubCreated = false;
+    let previousAccessionNo: string | null = null;
 
-      if ((upsertRes.rowCount ?? 0) === 0) {
-        await client.query(
-          `UPDATE "signals".funding_events
-           SET deleted_in_sec_index = false, deleted_detected_at = NULL
-           WHERE accession_no = $1 AND deleted_in_sec_index = true`,
-          [input.accessionNo],
-        );
-        await client.query('COMMIT');
-        return {
-          outcome: 'already_exists',
-          eventId: null,
-          roundRootAccession: input.accessionNo,
-          orphanStubCreated: false,
-        };
-      }
-
-      const row = upsertRes.rows[0]!;
-      const eventId = Number(row.id);
-      const promoted = !row.inserted_fresh;
-      if (promoted) {
-        await client.query(`DELETE FROM "signals".funding_related_persons WHERE event_id = $1`, [
-          eventId,
-        ]);
-      }
-      await insertRelatedPersons(client, eventId, parsed);
-      await client.query('COMMIT');
-      return {
-        outcome: promoted ? 'promoted_orphan_root' : 'inserted_new',
-        eventId,
-        roundRootAccession: input.accessionNo,
-        orphanStubCreated: false,
-      };
+    if (isAmendmentRow) {
+      const rootInfo = await resolveRoundRootForAmendment(client, input);
+      roundRootAccession = rootInfo.roundRootAccession;
+      orphanStubCreated = rootInfo.orphanStubCreated;
+      previousAccessionNo = parsed.previousAccessionNo?.trim() || null;
     }
 
-    // Amendment (D/A): resolve root D (or create an orphan stub if root has not arrived).
-    const rootInfo = await resolveRoundRootForAmendment(client, input);
-    const insRes = await client.query<{ id: number }>(
+    const upsertRes = await client.query<{ id: number; inserted_fresh: boolean }>(
       `INSERT INTO "signals".funding_events (
          accession_no, form_type, filed_date, index_day, cik, company_name, normalized_name,
          entity_type, jurisdiction_inc, year_inc, hq_city, hq_state_or_country,
@@ -254,18 +202,54 @@ export async function storeParsedFormD(
          orphan_amendment, deleted_in_sec_index, deleted_detected_at, raw_xml, source_url
        )
        VALUES (
-         $1, 'D/A', $2::date, $26::date, $3, $4, $5,
-         $6, $7, $8, $9, $10,
-         $11, $12, $13, $14, $15::text[],
-         $16::date, $17, $18, $19,
-         $20, true, $21, $22,
-         $23, false, NULL, $24, $25
+         $1, $2, $3::date, $4::date, $5, $6, $7,
+         $8, $9, $10, $11, $12,
+         $13, $14, $15, $16, $17::text[],
+         $18::date, $19, $20, $21,
+         $22, $23, $24, $25,
+         false, false, NULL, $26, $27
        )
-       ON CONFLICT (accession_no) DO NOTHING
-       RETURNING id`,
+       ON CONFLICT (accession_no) DO UPDATE SET
+         form_type = EXCLUDED.form_type,
+         filed_date = EXCLUDED.filed_date,
+         index_day = COALESCE(
+           LEAST("signals".funding_events.index_day, EXCLUDED.index_day),
+           "signals".funding_events.index_day,
+           EXCLUDED.index_day
+         ),
+         cik = EXCLUDED.cik,
+         company_name = EXCLUDED.company_name,
+         normalized_name = EXCLUDED.normalized_name,
+         entity_type = EXCLUDED.entity_type,
+         jurisdiction_inc = EXCLUDED.jurisdiction_inc,
+         year_inc = EXCLUDED.year_inc,
+         hq_city = EXCLUDED.hq_city,
+         hq_state_or_country = EXCLUDED.hq_state_or_country,
+         industry_group = EXCLUDED.industry_group,
+         is_fund = EXCLUDED.is_fund,
+         looks_like_vehicle = EXCLUDED.looks_like_vehicle,
+         revenue_range = EXCLUDED.revenue_range,
+         exemptions = EXCLUDED.exemptions,
+         date_first_sale = EXCLUDED.date_first_sale,
+         offering_amount = EXCLUDED.offering_amount,
+         offering_indefinite = EXCLUDED.offering_indefinite,
+         amount_sold = EXCLUDED.amount_sold,
+         investor_count = EXCLUDED.investor_count,
+         is_amendment = EXCLUDED.is_amendment,
+         previous_accession_no = EXCLUDED.previous_accession_no,
+         round_root_accession = EXCLUDED.round_root_accession,
+         orphan_amendment = false,
+         deleted_in_sec_index = false,
+         deleted_detected_at = NULL,
+         raw_xml = EXCLUDED.raw_xml,
+         source_url = EXCLUDED.source_url
+       WHERE "signals".funding_events.orphan_amendment = true
+       RETURNING id, (xmax = 0) AS inserted_fresh`,
       [
         input.accessionNo,
+        formTypeValue,
         input.filedDate,
+        effectiveIndexDay,
         parsed.cik,
         parsed.companyName,
         parsed.normalizedName,
@@ -284,40 +268,62 @@ export async function storeParsedFormD(
         parsed.offeringIndefinite,
         parsed.amountSold,
         parsed.investorCount,
-        parsed.previousAccessionNo,
-        rootInfo.roundRootAccession,
-        rootInfo.isOrphanSelf,
+        isAmendmentRow,
+        previousAccessionNo,
+        roundRootAccession,
         input.rawXml,
         input.sourceUrl,
-        effectiveIndexDay,
       ],
     );
 
-    if ((insRes.rowCount ?? 0) === 0) {
+    if ((upsertRes.rowCount ?? 0) === 0) {
       await client.query(
         `UPDATE "signals".funding_events
-         SET deleted_in_sec_index = false, deleted_detected_at = NULL
-         WHERE accession_no = $1 AND deleted_in_sec_index = true`,
-        [input.accessionNo],
+         SET
+           deleted_in_sec_index = false,
+           deleted_detected_at = CASE WHEN deleted_in_sec_index THEN NULL ELSE deleted_detected_at END,
+           index_day = COALESCE(LEAST(index_day, $2::date), index_day, $2::date)
+         WHERE accession_no = $1
+           AND NOT orphan_amendment
+           AND (
+             deleted_in_sec_index = true
+             OR index_day IS NULL
+             OR ($2::date IS NOT NULL AND index_day > $2::date)
+           )`,
+        [input.accessionNo, effectiveIndexDay],
       );
       await client.query('COMMIT');
       return {
         outcome: 'already_exists',
         eventId: null,
-        roundRootAccession: rootInfo.roundRootAccession,
-        orphanStubCreated: rootInfo.orphanStubCreated,
+        roundRootAccession,
+        orphanStubCreated,
+        promotedOrphanStub: false,
       };
     }
 
-    const eventId = Number(insRes.rows[0]!.id);
+    const row = upsertRes.rows[0]!;
+    const eventId = Number(row.id);
+    const promoted = !row.inserted_fresh;
+    if (promoted) {
+      await client.query(`DELETE FROM "signals".funding_related_persons WHERE event_id = $1`, [
+        eventId,
+      ]);
+      await relinkOrphanChainRoot(client, input.accessionNo, roundRootAccession);
+    }
     await insertRelatedPersons(client, eventId, parsed);
     await client.query('COMMIT');
 
     return {
-      outcome: 'inserted_amendment',
+      outcome: isAmendmentRow
+        ? 'inserted_amendment'
+        : promoted
+          ? 'promoted_orphan_root'
+          : 'inserted_new',
       eventId,
-      roundRootAccession: rootInfo.roundRootAccession,
-      orphanStubCreated: rootInfo.orphanStubCreated,
+      roundRootAccession,
+      orphanStubCreated,
+      promotedOrphanStub: promoted,
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);

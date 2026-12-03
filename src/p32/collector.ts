@@ -47,6 +47,7 @@ export interface CollectDayReport {
   insertedAmendment: number;
   promotedOrphanRoot: number;
   durationMs: number;
+  countCheck?: IndexDbComparison;
 }
 
 export interface CollectRunResult {
@@ -65,10 +66,10 @@ export interface IndexDbComparison {
   indexCount: number;
   dbCount: number;
   permanentFailureCount: number;
-  otherIndexDayCount?: number;
+  otherIndexDayCount: number;
   missingAccessions: string[];
   permanentFailureAccessions: string[];
-  otherIndexDayAccessions?: string[];
+  otherIndexDayAccessions: string[];
   extraDbAccessions: string[];
 }
 
@@ -581,7 +582,7 @@ export async function collectDays(deps: {
       let aborted403Reason: string | null = null;
 
       for (const entry of orderedEntries) {
-        if (await hasNonOrphanFiling(deps.pool, entry.accessionNo)) {
+        if (await hasNonOrphanFiling(deps.pool, entry.accessionNo, day)) {
           skippedExisting += 1;
           continue;
         }
@@ -682,7 +683,7 @@ export async function collectDays(deps: {
       }
       if (countMismatch) {
         summaryParts.push(
-          `index-vs-DB count mismatch (index=${countCheck.indexCount}, db=${countCheck.dbCount}, missing=${countCheck.missingAccessions.length}, extra=${countCheck.extraDbAccessions.length}, permFail=${countCheck.permanentFailureCount})`,
+          `index-vs-DB count mismatch (index=${countCheck.indexCount}, db=${countCheck.dbCount}, otherIndexDay=${countCheck.otherIndexDayCount}, missing=${countCheck.missingAccessions.length}, extra=${countCheck.extraDbAccessions.length}, permFail=${countCheck.permanentFailureCount})`,
         );
       }
 
@@ -695,6 +696,7 @@ export async function collectDays(deps: {
           'D/A': daCount,
           skipped_existing: skippedExisting,
           skipped_permanent_failure: skippedPermanentFailure,
+          other_index_day: countCheck.otherIndexDayCount,
           index_matched: countCheck.matched,
           count_mismatch: countMismatch,
         },
@@ -718,6 +720,7 @@ export async function collectDays(deps: {
         insertedAmendment,
         promotedOrphanRoot,
         durationMs,
+        countCheck,
       });
     }
 
@@ -1009,6 +1012,9 @@ export async function runBackfill(deps: {
       });
 
       const preCmp = await verifyIndexVsDbCounts(deps.pool, orderedEntries, [day]);
+      for (const acc of preCmp.otherIndexDayAccessions) {
+        await hasNonOrphanFiling(deps.pool, acc, day);
+      }
       if (preCmp.matched) {
         reports.push({
           day,

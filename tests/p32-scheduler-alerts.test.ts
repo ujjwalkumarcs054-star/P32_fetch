@@ -117,14 +117,44 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
     expect(sanitized).not.toContain('TOPSECRET_KEY');
     expect(sanitized).toContain('https://hooks.slack.com/[REDACTED_WEBHOOK]');
 
-    // Import guard: scheduler & alerts never import domain-verify, /v1/fetch, or loadTestDbUrls
-    for (const rel of ['src/p32/scheduler.ts', 'src/p32/alerts.ts', 'scripts/p32-scheduler.ts']) {
+    // Import guard: scheduler, alerts & collect-p32 never import domain-verify, /v1/fetch, or loadTestDbUrls
+    for (const rel of [
+      'src/p32/scheduler.ts',
+      'src/p32/alerts.ts',
+      'scripts/p32-scheduler.ts',
+      'scripts/collect-p32.ts',
+    ]) {
       const code = await fs.readFile(path.resolve(process.cwd(), rel), 'utf8');
       expect(code).not.toMatch(/domain-verify/i);
       expect(code).not.toContain('/v1/fetch');
       expect(code).not.toMatch(/\bloadTestDbUrls\b/);
       expect(code).not.toMatch(/\bprocess\.env\b/);
     }
+
+    // Running scripts/collect-p32.ts with invalid --day rejects cleanly without leaking DB credentials
+    let collectBadFailed = false;
+    let collectBadErr = '';
+    try {
+      await execFileAsync(
+        'npx',
+        ['tsx', 'scripts/collect-p32.ts', '--day', '2026-02-30', '--max-requests', '10'],
+        {
+          shell: process.platform === 'win32',
+          env: {
+            ...process.env,
+            DATABASE_URL: 'postgres://u:SECRET_DB_PASS@127.0.0.1:5432/db',
+            SIGNALS_DATABASE_URL: 'postgres://s:SECRET_DB_PASS@127.0.0.1:5432/db',
+          },
+          timeout: 15_000,
+        },
+      );
+    } catch (err) {
+      collectBadFailed = true;
+      collectBadErr = (err as { stderr?: string }).stderr ?? '';
+    }
+    expect(collectBadFailed).toBe(true);
+    expect(collectBadErr).toContain('Invalid calendar date');
+    expect(collectBadErr).not.toContain('SECRET_DB_PASS');
 
     // Running scripts/p32-scheduler.ts with P32_SCHEDULER_ENABLED=false logs once and exits 0 cleanly
     const res = await execFileAsync('npx', ['tsx', 'scripts/p32-scheduler.ts'], {
@@ -912,10 +942,73 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
       );
       expect(stillFirstIndex.rows[0]?.index_day).toBe('2026-12-01');
 
-      const run2 = await db.signalsPool.query<{ status: string }>(
-        `SELECT status FROM "signals".collector_runs WHERE day = '2026-12-02' ORDER BY id DESC LIMIT 1`,
+      const run2 = await db.signalsPool.query<{
+        status: string;
+        rows_by_type: Record<string, unknown>;
+      }>(
+        `SELECT status, rows_by_type FROM "signals".collector_runs WHERE day = '2026-12-02' ORDER BY id DESC LIMIT 1`,
       );
       expect(run2.rows[0]?.status).toBe('ok');
+      expect(run2.rows[0]?.rows_by_type.other_index_day).toBe(1);
+      expect(day2Res.days[0]?.countCheck?.matched).toBe(true);
+      expect(day2Res.days[0]?.countCheck?.otherIndexDayAccessions).toEqual(['0009200001-26-000001']);
+
+      // 2b) Earlier index_day (2026-11-27) collected AFTER 2026-12-01 moves index_day to LEAST ('2026-11-27'),
+      //     and re-running 2026-12-01 still sees accession as present under other_index_day with status='ok'.
+      const idx20261127 = [
+        IDX_HEADER,
+        'D           Lagging Coissuer LLC                                          9200001     2026-10-06  edgar/data/9200001/0009200001-26-000001.txt',
+      ].join('\n');
+      secPool
+        .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261127.idx', method: 'GET' })
+        .reply(200, idx20261127);
+
+      const earlierDayRes = await collectDays({
+        pool: db.signalsPool,
+        client,
+        days: ['2026-11-27'],
+      });
+      expect(earlierDayRes.totalFailed).toBe(0);
+      expect(earlierDayRes.days[0]?.fetched).toBe(0);
+      expect(earlierDayRes.days[0]?.skippedExisting).toBe(1);
+      expect(earlierDayRes.days[0]?.countCheck?.matched).toBe(true);
+      expect(earlierDayRes.days[0]?.countCheck?.dbCount).toBe(1);
+
+      const leastIndexRes = await db.signalsPool.query<{ index_day: string }>(
+        `SELECT index_day::text AS index_day FROM "signals".funding_events WHERE accession_no = '0009200001-26-000001'`,
+      );
+      expect(leastIndexRes.rows[0]?.index_day).toBe('2026-11-27');
+
+      // DB trigger from migration 010 also prevents moving index_day forward via raw SQL UPDATE
+      await db.signalsPool.query(
+        `UPDATE "signals".funding_events SET index_day = '2026-12-05' WHERE accession_no = '0009200001-26-000001'`,
+      );
+      const afterSqlUpdateRes = await db.signalsPool.query<{ index_day: string }>(
+        `SELECT index_day::text AS index_day FROM "signals".funding_events WHERE accession_no = '0009200001-26-000001'`,
+      );
+      expect(afterSqlUpdateRes.rows[0]?.index_day).toBe('2026-11-27');
+
+      // Re-run 2026-12-01 check: 0009200001-26-000001 now lives on 2026-11-27 -> reported as other_index_day, status='ok'
+      secPool
+        .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261201.idx', method: 'GET' })
+        .reply(200, idx20261201);
+      const recheck20261201Res = await collectDays({
+        pool: db.signalsPool,
+        client,
+        days: ['2026-12-01'],
+      });
+      expect(recheck20261201Res.days[0]?.countCheck).toMatchObject({
+        matched: true,
+        indexCount: 2,
+        dbCount: 1,
+        otherIndexDayCount: 1,
+        otherIndexDayAccessions: ['0009200001-26-000001'],
+        missingAccessions: [],
+      });
+      const runReCheck = await db.signalsPool.query<{ status: string }>(
+        `SELECT status FROM "signals".collector_runs WHERE day = '2026-12-01' ORDER BY id DESC LIMIT 1`,
+      );
+      expect(runReCheck.rows[0]?.status).toBe('ok');
 
       // 3) Count mismatch with failed = 0 forces status = 'partial_failure' with sanitized error_summary
       await db.signalsPool.query(

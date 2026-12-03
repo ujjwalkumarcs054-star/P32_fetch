@@ -1,64 +1,239 @@
+import fs from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { loadConfig } from '../src/config.js';
 import { collectDays } from '../src/p32/collector.js';
-import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
+import {
+  buildDailyIndexUrl,
+  createPgSecRateGate,
+  EdgarClient,
+} from '../src/p32/edgar-client.js';
 import { createPool, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
-function getLastNUtcDays(n: number): string[] {
-  const days: string[] = [];
-  const now = new Date();
-  for (let offset = 1; offset <= n; offset += 1) {
-    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - offset));
-    days.push(d.toISOString().slice(0, 10));
+const DEFAULT_MAX_REQUESTS = 350;
+
+const DOMAIN_VERIFY_TECH_GROUPS = [
+  'Other Technology',
+  'Technology',
+  'Computers',
+  'Telecommunications',
+  'Semiconductors',
+  'Electronics',
+  'Biotechnology',
+];
+
+function replaceDbHostForHostRunner(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.hostname === 'postgres' && !fs.existsSync('/.dockerenv')) {
+    parsed.hostname = '127.0.0.1';
+    parsed.port = '15432';
   }
-  return days.reverse();
+  return parsed.toString();
+}
+
+function isValidCalendarDay(day: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    return false;
+  }
+  const dt = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === day;
+}
+
+function parseCliArgs(argv: string[]): { days: string[]; maxRequests: number } {
+  const days: string[] = [];
+  let maxRequests = DEFAULT_MAX_REQUESTS;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '--day') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Missing value for --day YYYY-MM-DD');
+      }
+      if (!isValidCalendarDay(value)) {
+        throw new Error(`Invalid calendar date for --day: ${value} (expected YYYY-MM-DD)`);
+      }
+      if (!days.includes(value)) {
+        days.push(value);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith('--day=')) {
+      const value = arg.slice('--day='.length);
+      if (!isValidCalendarDay(value)) {
+        throw new Error(`Invalid calendar date for --day: ${value} (expected YYYY-MM-DD)`);
+      }
+      if (!days.includes(value)) {
+        days.push(value);
+      }
+      continue;
+    }
+
+    if (arg === '--max-requests') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Missing value for --max-requests N');
+      }
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isInteger(parsed) || String(parsed) !== value || parsed <= 0) {
+        throw new Error(`Invalid --max-requests value: ${value} (expected positive integer)`);
+      }
+      maxRequests = parsed;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith('--max-requests=')) {
+      const value = arg.slice('--max-requests='.length);
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isInteger(parsed) || String(parsed) !== value || parsed <= 0) {
+        throw new Error(`Invalid --max-requests value: ${value} (expected positive integer)`);
+      }
+      maxRequests = parsed;
+      continue;
+    }
+
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  if (days.length === 0) {
+    throw new Error(
+      'At least one --day YYYY-MM-DD is required (example: --day 2026-11-27 --max-requests 10)',
+    );
+  }
+
+  days.sort((a, b) => a.localeCompare(b));
+  return { days, maxRequests };
 }
 
 async function main(): Promise<void> {
+  const { days, maxRequests } = parseCliArgs(process.argv.slice(2));
+
   const config = loadConfig();
+  if (!config.secUserAgent || config.secUserAgent.toLowerCase().includes('example.com')) {
+    throw new Error('SEC_USER_AGENT in .env must be set with a real contact email (not example.com)');
+  }
   if (!config.signalsDatabaseUrl) {
-    throw new Error('SIGNALS_DATABASE_URL environment variable is required for P32 collector');
+    throw new Error('SIGNALS_DATABASE_URL is required');
   }
 
-  const daysArgIdx = process.argv.indexOf('--days');
-  const numDays =
-    daysArgIdx >= 0 && process.argv[daysArgIdx + 1]
-      ? Number.parseInt(process.argv[daysArgIdx + 1]!, 10)
-      : 3;
-  if (!Number.isFinite(numDays) || numDays <= 0 || numDays > 30) {
-    throw new Error('--days must be an integer between 1 and 30');
-  }
+  const fetchDbUrl = replaceDbHostForHostRunner(config.databaseUrl);
+  const signalsDbUrl = replaceDbHostForHostRunner(config.signalsDatabaseUrl);
 
-  const fetchPool = createPool(config.databaseUrl);
+  const fetchPool = createPool(fetchDbUrl);
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(config.signalsDatabaseUrl);
-  const rateGate = createPgSecRateGate(signalsPool);
+  const signalsPool = createPool(signalsDbUrl);
   const client = new EdgarClient({
     secUserAgent: config.secUserAgent,
-    rateGate,
+    rateGate: createPgSecRateGate(signalsPool),
     ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+    maxRetries: 0,
+    maxTotalRequests: maxRequests,
+    abortOnAny403: true,
+    maxConsecutive429BeforeAbort: 2,
   });
 
+  const totalStartedMs = performance.now();
   try {
-    const days = getLastNUtcDays(numDays);
-    const result = await collectDays({
-      pool: signalsPool,
-      client,
-      days,
-      logWarning: (msg) => console.warn(msg),
-    });
+    const warnings: string[] = [];
+    const perDay: Array<Record<string, unknown>> = [];
 
-    if (result.exitedDueToLock) {
-      console.log(result.message);
-      return;
+    for (const day of days) {
+      const reqBefore = client.getRequestCount();
+      const dayStartedMs = performance.now();
+
+      const runResult = await collectDays({
+        pool: signalsPool,
+        client,
+        days: [day],
+        logWarning: (w) => warnings.push(w),
+      });
+
+      const dayDurationMs = Math.round(performance.now() - dayStartedMs);
+      const dayRequests = client.getRequestCount() - reqBefore;
+
+      const collectorRunRes = await signalsPool.query(
+        `SELECT id, day::text AS day, run_type, status, rows_by_type, fetched, parsed, failed, duration_ms, error_summary, ran_at
+         FROM "signals".collector_runs
+         WHERE day = $1::date
+         ORDER BY id DESC
+         LIMIT 1`,
+        [day],
+      );
+
+      const dbDaySummaryRes = await signalsPool.query<{
+        total_non_orphan: string;
+        d_count: string;
+        da_count: string;
+        domain_verify_pool_day: string;
+      }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE NOT orphan_amendment)::bigint::text AS total_non_orphan,
+           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D')::bigint::text AS d_count,
+           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D/A')::bigint::text AS da_count,
+           COUNT(*) FILTER (
+             WHERE form_type = 'D'
+               AND NOT is_fund
+               AND NOT looks_like_vehicle
+               AND NOT orphan_amendment
+               AND NOT deleted_in_sec_index
+               AND industry_group = ANY($2::text[])
+           )::bigint::text AS domain_verify_pool_day
+         FROM "signals".funding_events
+         WHERE index_day = $1::date`,
+        [day, DOMAIN_VERIFY_TECH_GROUPS],
+      );
+
+      perDay.push({
+        day,
+        indexUrl: buildDailyIndexUrl(day),
+        requestCount: dayRequests,
+        durationMs: dayDurationMs,
+        exitedDueToLock: runResult.exitedDueToLock,
+        aborted: runResult.aborted ?? false,
+        abortReason: runResult.abortReason ?? null,
+        failuresByType: runResult.failuresByType ?? {},
+        permanentFailuresMarked: runResult.permanentFailuresMarked ?? 0,
+        dayReport: runResult.days[0] ?? null,
+        dbSummaryByIndexDay: dbDaySummaryRes.rows[0],
+        latestCollectorRunRow: collectorRunRes.rows[0] ?? null,
+      });
+
+      if (runResult.exitedDueToLock || runResult.aborted) {
+        break;
+      }
     }
 
-    console.log(JSON.stringify(result, null, 2));
+    const permCountRes = await signalsPool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM "signals".collector_filing_failures WHERE permanent_failure = true`,
+    );
+    const domainCountRes = await signalsPool.query<{ populated_domains: string }>(
+      `SELECT count(*) FILTER (WHERE domain IS NOT NULL)::text AS populated_domains FROM "signals".funding_events`,
+    );
+
+    console.log(
+      JSON.stringify(
+        {
+          days,
+          totalRequests: client.getRequestCount(),
+          maxRequests,
+          totalDurationMs: Math.round(performance.now() - totalStartedMs),
+          perDay,
+          permanentFailuresTotal: Number.parseInt(permCountRes.rows[0]?.cnt ?? '0', 10),
+          populatedDomainsTotal: Number.parseInt(domainCountRes.rows[0]?.populated_domains ?? '0', 10),
+          warningCount: warnings.length,
+        },
+        null,
+        2,
+      ),
+    );
   } finally {
     await client.close();
     await signalsPool.end();
@@ -66,6 +241,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Collector failed:', sanitizeErrorMessage(err));
+  console.error('collect-p32 failed:', sanitizeErrorMessage(err));
   process.exit(1);
 });

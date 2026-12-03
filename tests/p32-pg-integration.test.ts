@@ -367,6 +367,111 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
         accession_no: '0001000099-26-000091',
         orphan_amendment: false,
       });
+
+      // Chained orphan D/A promotion: D/A #2 arrives first creating stub for #1,
+      // then #1 arrives as a D/A pointing to #0, then #0 arrives as D.
+      const chainDa2Xml = syntheticXml({
+        formType: 'D/A',
+        cik: '1000199',
+        companyName: 'Delta Chain Bio Inc',
+        previousAccessionNo: '0001000199-26-000001',
+      });
+      const da2Res = await storeParsedFormD(db.signalsPool, {
+        accessionNo: '0001000199-26-000002',
+        filedDate: '2026-12-01',
+        indexDay: '2026-12-01',
+        rawXml: chainDa2Xml,
+        sourceUrl: 'https://www.sec.gov/Archives/edgar/data/1000199/000100019926000002/primary_doc.xml',
+        parsed: parseFormDXml(chainDa2Xml),
+      });
+      expect(da2Res.orphanStubCreated).toBe(true);
+      expect(da2Res.roundRootAccession).toBe('0001000199-26-000001');
+      expect(await countNewNonFundEvents(db.signalsPool)).toBe(3);
+
+      // Placeholder #1 arrives as D/A (pointing to #0): replaces stub #1, re-links #2 -> #0, never counts as new D
+      const chainDa1Xml = syntheticXml({
+        formType: 'D/A',
+        cik: '1000199',
+        companyName: 'Delta Chain Bio Inc',
+        previousAccessionNo: '0001000199-26-000000',
+      });
+      const da1Res = await storeParsedFormD(db.signalsPool, {
+        accessionNo: '0001000199-26-000001',
+        filedDate: '2026-11-27',
+        indexDay: '2026-11-27',
+        rawXml: chainDa1Xml,
+        sourceUrl: 'https://www.sec.gov/Archives/edgar/data/1000199/000100019926000001/primary_doc.xml',
+        parsed: parseFormDXml(chainDa1Xml),
+      });
+      expect(da1Res.outcome).toBe('inserted_amendment');
+      expect(da1Res.promotedOrphanStub).toBe(true);
+      expect(da1Res.orphanStubCreated).toBe(true); // created stub for #0
+      expect(da1Res.roundRootAccession).toBe('0001000199-26-000000');
+      expect(await countNewNonFundEvents(db.signalsPool)).toBe(3);
+
+      // Re-ingesting #1 must be idempotent and never double count
+      const da1DupRes = await storeParsedFormD(db.signalsPool, {
+        accessionNo: '0001000199-26-000001',
+        filedDate: '2026-11-27',
+        indexDay: '2026-11-27',
+        rawXml: chainDa1Xml,
+        sourceUrl: 'https://www.sec.gov/Archives/edgar/data/1000199/000100019926000001/primary_doc.xml',
+        parsed: parseFormDXml(chainDa1Xml),
+      });
+      expect(da1DupRes.outcome).toBe('already_exists');
+
+      // Root #0 arrives as Form D: promotes stub #0, full chain (#0, #1, #2) shares root #0, count = +1 once (4 total)
+      const chainD0Xml = syntheticXml({
+        formType: 'D',
+        cik: '1000199',
+        companyName: 'Delta Chain Bio Inc',
+      });
+      const d0Res = await storeParsedFormD(db.signalsPool, {
+        accessionNo: '0001000199-26-000000',
+        filedDate: '2026-11-18',
+        indexDay: '2026-11-18',
+        rawXml: chainD0Xml,
+        sourceUrl: 'https://www.sec.gov/Archives/edgar/data/1000199/000100019926000000/primary_doc.xml',
+        parsed: parseFormDXml(chainD0Xml),
+      });
+      expect(d0Res.outcome).toBe('promoted_orphan_root');
+      expect(await countNewNonFundEvents(db.signalsPool)).toBe(4);
+
+      const relinkedChain = await db.signalsPool.query<{
+        accession_no: string;
+        form_type: string;
+        orphan_amendment: boolean;
+        previous_accession_no: string | null;
+        round_root_accession: string;
+      }>(
+        `SELECT accession_no, form_type, orphan_amendment, previous_accession_no, round_root_accession
+         FROM "signals".funding_events
+         WHERE cik = '0001000199'
+         ORDER BY accession_no ASC`,
+      );
+      expect(relinkedChain.rows).toEqual([
+        {
+          accession_no: '0001000199-26-000000',
+          form_type: 'D',
+          orphan_amendment: false,
+          previous_accession_no: null,
+          round_root_accession: '0001000199-26-000000',
+        },
+        {
+          accession_no: '0001000199-26-000001',
+          form_type: 'D/A',
+          orphan_amendment: false,
+          previous_accession_no: '0001000199-26-000000',
+          round_root_accession: '0001000199-26-000000',
+        },
+        {
+          accession_no: '0001000199-26-000002',
+          form_type: 'D/A',
+          orphan_amendment: false,
+          previous_accession_no: '0001000199-26-000001',
+          round_root_accession: '0001000199-26-000000',
+        },
+      ]);
     } finally {
       await mockAgent.close();
     }
@@ -510,7 +615,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       }
 
       expect(exitCode).not.toBe(0);
-      expect(combined).toContain('009_signals_index_day.sql');
+      expect(combined).toContain('010_signals_index_day_least.sql');
       if (secretPw) {
         expect(combined).not.toContain(secretPw);
       }

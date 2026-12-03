@@ -653,7 +653,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       parseDailyFormIndexStrict('Form Type  Company Name\n----------\nD  CutOffCorpWithoutCikOrFile'),
     ).toThrowError(EdgarClientError);
 
-    expect(LATEST_SCHEMA_MIGRATION).toBe('009_signals_index_day.sql');
+    expect(LATEST_SCHEMA_MIGRATION).toBe('010_signals_index_day_least.sql');
 
     const missingTablePool = {
       async query() {
@@ -665,7 +665,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(missingTablePool)).rejects.toThrowError(
-      /009_signals_index_day\.sql/,
+      /010_signals_index_day_least\.sql/,
     );
 
     const outdatedPool = {
@@ -674,7 +674,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(outdatedPool)).rejects.toThrowError(
-      /009_signals_index_day\.sql/,
+      /010_signals_index_day_least\.sql/,
     );
 
     const upToDatePool = {
