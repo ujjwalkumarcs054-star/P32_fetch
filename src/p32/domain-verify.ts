@@ -16,6 +16,7 @@ export const TECH_INDUSTRY_GROUPS = [
 
 export const CANDIDATE_TLDS = ['.com', '.ai', '.io', '.co'] as const;
 export const DEFAULT_MAX_FETCH_CALLS_PER_RUN = 50;
+export const DEFAULT_MAX_CONSECUTIVE_NETWORK_FAILURES = 10;
 
 export const PARKED_DOMAINS = [
   'sedoparking.com',
@@ -180,6 +181,7 @@ export interface VerifyDomainsOptions {
   edgarClient?: EdgarClient;
   maxFetchCallsPerRun?: number;
   maxSecRequestsPerRun?: number;
+  maxConsecutiveNetworkFailures?: number;
   limitIssuers?: number;
   testHooks?: DomainVerifyTestHooks;
 }
@@ -233,8 +235,19 @@ export interface IssuerVerificationOutcome {
   reason: string;
 }
 
+export interface FetchOutcomeCounts {
+  ok200: number;
+  robots: number;
+  blocked_address: number;
+  timeout: number;
+  other: number;
+}
+
 export interface VerifyDomainsReport {
   checkedIssuers: number;
+  aborted: boolean;
+  abortReason: string | null;
+  consecutiveNetworkFailures: number;
   verifiedCount: number;
   guessCount: number;
   noneCount: number;
@@ -242,6 +255,7 @@ export interface VerifyDomainsReport {
   maxSecRequestsPerRun: number;
   fetchCallsUsed: number;
   maxFetchCallsPerRun: number;
+  fetchOutcomesByCategory: FetchOutcomeCounts;
   robotsBlockedCount: number;
   parkedOrForSaleCount: number;
   placeholderCount: number;
@@ -249,6 +263,36 @@ export interface VerifyDomainsReport {
   skippedDueToSecCap: string[];
   skippedDueToFetchCap: string[];
   outcomes: IssuerVerificationOutcome[];
+}
+
+function classifyFetchOutcomeCategory(
+  page: FetchServicePageResult,
+): { category: keyof FetchOutcomeCounts; isNetworkFailure: boolean } {
+  if (page.ok && page.httpStatus === 200 && (page.upstreamStatus ?? 200) === 200) {
+    return { category: 'ok200', isNetworkFailure: false };
+  }
+  if (!page.ok) {
+    const err = (page.error ?? '').toLowerCase();
+    if (err === 'robots_disallowed') {
+      return { category: 'robots', isNetworkFailure: false };
+    }
+    if (err === 'blocked_address') {
+      return { category: 'blocked_address', isNetworkFailure: false };
+    }
+    if (err === 'timeout' || err.includes('timed out') || err.includes('timeout')) {
+      return { category: 'timeout', isNetworkFailure: true };
+    }
+    if (
+      err === 'render_failed' ||
+      (page.httpStatus >= 500 && err !== 'pool_busy') ||
+      /econnrefused|econnreset|etimedout|ehostunreach|enetunreach|enotfound|eai_again|socket hang up|connect/i.test(
+        err,
+      )
+    ) {
+      return { category: 'other', isNetworkFailure: true };
+    }
+  }
+  return { category: 'other', isNetworkFailure: false };
 }
 
 function escapeRegExp(s: string): string {
@@ -656,6 +700,8 @@ export async function verifyCompanyDomains(
   assertValidBotInfoUrlForDomainVerify(opts.botInfoUrl);
   const maxFetchCallsPerRun = opts.maxFetchCallsPerRun ?? DEFAULT_MAX_FETCH_CALLS_PER_RUN;
   const maxSecRequestsPerRun = opts.maxSecRequestsPerRun ?? 45;
+  const maxConsecutiveNetworkFailures =
+    opts.maxConsecutiveNetworkFailures ?? DEFAULT_MAX_CONSECUTIVE_NETWORK_FAILURES;
   const limitIssuers = opts.limitIssuers ?? 100;
   const dnsLookup = opts.testHooks?.dnsLookup ?? defaultDnsResolves;
 
@@ -679,18 +725,64 @@ export async function verifyCompanyDomains(
 
   let secRequestsUsed = 0;
   let fetchCallsUsed = 0;
+  let consecutiveNetworkFailures = 0;
+  let aborted = false;
+  let abortReason: string | null = null;
   let verifiedCount = 0;
   let guessCount = 0;
   let noneCount = 0;
   let robotsBlockedCount = 0;
   let parkedOrForSaleCount = 0;
   let placeholderCount = 0;
+  const fetchOutcomesByCategory: FetchOutcomeCounts = {
+    ok200: 0,
+    robots: 0,
+    blocked_address: 0,
+    timeout: 0,
+    other: 0,
+  };
   const verifiedBySignal: Record<string, number> = {};
   const skippedDueToSecCap: string[] = [];
   const skippedDueToFetchCap: string[] = [];
   const outcomes: IssuerVerificationOutcome[] = [];
 
+  const attemptDomainFetch = async (
+    issuer: DomainVerifyIssuer,
+    domain: string,
+    source: 'sec_submissions' | 'name_candidate',
+  ): Promise<ReturnType<typeof evaluatePageVerification>> => {
+    fetchCallsUsed += 1;
+    const page = await fetchViaFetchService({
+      fetchBaseUrl: opts.fetchBaseUrl,
+      fetchToken: opts.fetchToken,
+      targetUrl: `https://${domain}/`,
+      ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
+    });
+
+    const outcomeInfo = classifyFetchOutcomeCategory(page);
+    fetchOutcomesByCategory[outcomeInfo.category] += 1;
+    if (outcomeInfo.isNetworkFailure) {
+      consecutiveNetworkFailures += 1;
+    } else {
+      consecutiveNetworkFailures = 0;
+    }
+
+    const evalRes = evaluatePageVerification({ issuer, page, source });
+    if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
+    if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
+    if (evalRes.isPlaceholder) placeholderCount += 1;
+
+    if (consecutiveNetworkFailures >= maxConsecutiveNetworkFailures) {
+      aborted = true;
+      abortReason = `Aborted domain verification: ${consecutiveNetworkFailures} consecutive fetch calls failed with network errors (timeouts or connection failures); verify outbound IPv4 route`;
+    }
+    return evalRes;
+  };
+
   for (const issuer of issuersRes.rows) {
+    if (aborted) {
+      break;
+    }
     if (issuer.domain_source === 'manual') {
       continue;
     }
@@ -718,18 +810,10 @@ export async function verifyCompanyDomains(
         skippedDueToFetchCap.push(issuer.accession_no);
         continue;
       }
-      fetchCallsUsed += 1;
-      const page = await fetchViaFetchService({
-        fetchBaseUrl: opts.fetchBaseUrl,
-        fetchToken: opts.fetchToken,
-        targetUrl: `https://${secWebsiteDomain}/`,
-        ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
-      });
-      const evalRes = evaluatePageVerification({ issuer, page, source: 'sec_submissions' });
-      if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
-      if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
-      if (evalRes.isPlaceholder) placeholderCount += 1;
-
+      const evalRes = await attemptDomainFetch(issuer, secWebsiteDomain, 'sec_submissions');
+      if (aborted) {
+        break;
+      }
       if (evalRes.confidence === 'verified') {
         decided = {
           accessionNo: issuer.accession_no,
@@ -752,7 +836,7 @@ export async function verifyCompanyDomains(
     }
 
     // 2. Fallback: up to 4 candidates derived strictly from company normalized_name
-    if (!decided) {
+    if (!decided && !aborted) {
       const candidates = generateCompanyDomainCandidates(issuer.normalized_name);
       let hitCapDuringCandidates = false;
 
@@ -766,17 +850,10 @@ export async function verifyCompanyDomains(
           break;
         }
 
-        fetchCallsUsed += 1;
-        const page = await fetchViaFetchService({
-          fetchBaseUrl: opts.fetchBaseUrl,
-          fetchToken: opts.fetchToken,
-          targetUrl: `https://${candidateDomain}/`,
-          ...(opts.testHooks?.fetchDispatcher ? { dispatcher: opts.testHooks.fetchDispatcher } : {}),
-        });
-        const evalRes = evaluatePageVerification({ issuer, page, source: 'name_candidate' });
-        if (evalRes.isRobotsBlocked) robotsBlockedCount += 1;
-        if (evalRes.isParkedOrForSale) parkedOrForSaleCount += 1;
-        if (evalRes.isPlaceholder) placeholderCount += 1;
+        const evalRes = await attemptDomainFetch(issuer, candidateDomain, 'name_candidate');
+        if (aborted) {
+          break;
+        }
 
         if (evalRes.confidence === 'verified') {
           decided = {
@@ -801,6 +878,10 @@ export async function verifyCompanyDomains(
         }
       }
 
+      if (aborted) {
+        break;
+      }
+
       if (!decided) {
         if (bestGuess) {
           decided = bestGuess;
@@ -809,6 +890,10 @@ export async function verifyCompanyDomains(
           continue;
         }
       }
+    }
+
+    if (aborted) {
+      break;
     }
 
     if (!decided) {
@@ -845,6 +930,9 @@ export async function verifyCompanyDomains(
 
   return {
     checkedIssuers: issuersRes.rows.length,
+    aborted,
+    abortReason,
+    consecutiveNetworkFailures,
     verifiedCount,
     guessCount,
     noneCount,
@@ -852,6 +940,7 @@ export async function verifyCompanyDomains(
     maxSecRequestsPerRun,
     fetchCallsUsed,
     maxFetchCallsPerRun,
+    fetchOutcomesByCategory,
     robotsBlockedCount,
     parkedOrForSaleCount,
     placeholderCount,

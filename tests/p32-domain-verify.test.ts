@@ -652,4 +652,78 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       await mockFetchAgent.close();
     }
   });
+
+  it('aborts after 10 consecutive network errors (timeouts/connection failures) and classifies fetch outcome counts', async () => {
+    const db = await createThrowawayTestDb();
+    const fetchMock = new MockAgent();
+    fetchMock.disableNetConnect();
+
+    try {
+      // Seed 4 issuers whose 4 candidates each (= 16 potential fetches) return consecutive network errors
+      for (let i = 1; i <= 4; i += 1) {
+        const acc = `000088000${i}-26-000001`;
+        await db.signalsPool.query(
+          `INSERT INTO "signals".funding_events (
+             accession_no, form_type, filed_date, cik, company_name, normalized_name,
+             hq_city, hq_state_or_country, industry_group, is_fund, looks_like_vehicle,
+             is_amendment, round_root_accession, orphan_amendment, raw_xml, source_url
+           ) VALUES (
+             $1, 'D', '2026-12-01', $2, $3, $4,
+             'Austin', 'TX', 'Technology', false, false,
+             false, $1, false, '<x/>', 'https://www.sec.gov/x.xml'
+           )`,
+          [acc, `000088000${i}`, `NetFail ${i} Inc.`, `netfail${i}`],
+        );
+      }
+
+      // First 5 calls: timeout; next 5 calls: render_failed (connection failure) => 10 consecutive -> abort!
+      let callNum = 0;
+      fetchMock
+        .get('http://127.0.0.1:3099')
+        .intercept({ path: '/v1/fetch', method: 'POST' })
+        .reply(() => {
+          callNum += 1;
+          if (callNum <= 5) {
+            return {
+              statusCode: 504,
+              data: JSON.stringify({ error: 'timeout', message: 'Request timed out' }),
+              responseOptions: { headers: { 'content-type': 'application/json' } },
+            };
+          }
+          return {
+            statusCode: 500,
+            data: JSON.stringify({ error: 'render_failed', message: 'connect ECONNREFUSED' }),
+            responseOptions: { headers: { 'content-type': 'application/json' } },
+          };
+        })
+        .persist();
+
+      const report = await verifyCompanyDomains({
+        pool: db.signalsPool,
+        fetchBaseUrl: 'http://127.0.0.1:3099',
+        fetchToken: 'test-token',
+        botInfoUrl: 'https://bot.namekart-test.invalid/bot',
+        maxFetchCallsPerRun: 50,
+        testHooks: {
+          fetchDispatcher: fetchMock,
+          dnsLookup: async () => true,
+        },
+      });
+
+      expect(report.aborted).toBe(true);
+      expect(report.abortReason).toContain('10 consecutive fetch calls failed with network errors');
+      expect(report.fetchCallsUsed).toBe(10);
+      expect(report.consecutiveNetworkFailures).toBe(10);
+      expect(report.fetchOutcomesByCategory).toEqual({
+        ok200: 0,
+        robots: 0,
+        blocked_address: 0,
+        timeout: 5,
+        other: 5,
+      });
+    } finally {
+      await fetchMock.close();
+      await db.drop();
+    }
+  });
 });

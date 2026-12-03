@@ -113,6 +113,9 @@ async function main(): Promise<void> {
         2,
       ),
     );
+    if (report.aborted) {
+      process.exitCode = 1;
+    }
   } finally {
     await edgarClient.close();
     await signalsPool.end();
