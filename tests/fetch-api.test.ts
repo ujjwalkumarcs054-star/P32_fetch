@@ -633,4 +633,72 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
       await smallRecyclePool.close();
     }
   });
+
+  // Phase 11: offline proof of the remaining two recycle triggers (spec 2.3) with low thresholds
+  // injected in code (BrowserPoolOptions), so no 30-minute wait and no real site is needed.
+  it('recycles Chromium after the recycleMs age threshold (time-based trigger)', async () => {
+    const agePool = new BrowserPool({
+      maxConcurrent: 1,
+      maxQueue: 1,
+      recycleMs: 50,
+      testHooks: makeBrowserHooks(),
+    });
+
+    try {
+      // With a 50 ms age limit the browser is already "old" when the first render releases its
+      // slot, so the pool recycles either at that release or before the next render.
+      await agePool.render({
+        url: 'http://fixture.example/pricing',
+        userAgent: testConfig.userAgent,
+      });
+      await new Promise((r) => setTimeout(r, 150));
+
+      await agePool.render({
+        url: 'http://fixture.example/pricing',
+        userAgent: testConfig.userAgent,
+      });
+      // Each release of an idle pool older than recycleMs recycles Chromium, and both renders
+      // succeeded on a freshly launched browser.
+      expect(agePool.getStats().recycleCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await agePool.close();
+    }
+  });
+
+  it('recycles Chromium after a render timeout (crash/timeout trigger)', async () => {
+    const timeoutPool = new BrowserPool({
+      maxConcurrent: 1,
+      maxQueue: 1,
+      testHooks: makeBrowserHooks(),
+    });
+
+    try {
+      await timeoutPool.render({
+        url: 'http://fixture.example/pricing',
+        userAgent: testConfig.userAgent,
+      });
+      expect(timeoutPool.getStats().recycleCount).toBe(0);
+
+      await expect(
+        timeoutPool.render({
+          url: 'http://fixture.example/slow',
+          userAgent: testConfig.userAgent,
+          timeoutMs: 400,
+        }),
+      ).rejects.toMatchObject({ code: 'timeout' });
+
+      while (slowReleaseCallbacks.length > 0) {
+        slowReleaseCallbacks.shift()?.();
+      }
+
+      await timeoutPool.render({
+        url: 'http://fixture.example/pricing',
+        userAgent: testConfig.userAgent,
+      });
+      expect(timeoutPool.getStats().recycleCount).toBe(1);
+      expect(timeoutPool.getStats().pagesRendered).toBe(1);
+    } finally {
+      await timeoutPool.close();
+    }
+  });
 });
