@@ -69,6 +69,7 @@ and a request cap; abort on SEC 403 or repeated 429; no automatic retries in liv
 2. `robots_reason` plumbing in `src/fetch/proxy.ts` and `src/fetch/safe-fetch.ts` (metadata only; owner approved keeping it).
 3. Test child processes inherit the full environment (`...process.env`, 8 sites, `docs/hardening-audit.md` section 5).
 4. `.env.example` history (commits `445d88c`, `7bce926`, `6144531`): **pending owner check** that it held placeholders only. It was not read in Phase 11.
+5. `scripts/soak-offline.ts` is a second token-creating path (inserts a temporary caller directly into `fetch.api_tokens`, outside `create-token.ts`) and ships in the runtime image through `dist/scripts/`. The owner decides whether to exclude it from the image.
 
 **Still PENDING or UNVERIFIED:**
 - **arm64 runtime boot.** The Playwright image manifest lists `linux/arm64`, but nothing was booted on an arm64 host (this machine is not arm64). Must be booted before deploy.
