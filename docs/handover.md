@@ -44,7 +44,7 @@ All commands use the dev override: `docker compose -f docker-compose.yml -f dock
 | Domain verification (live, capped) | `scripts/domain-verify.ts` (`--limit`, `--max-sec-requests`, `--max-fetch-calls`, `--token-stdin`) |
 | Reset permanent failures | `scripts/reset-permanent-failures.ts --all` or `--accession <no>` |
 | Retention | `scripts/retention.ts` |
-| Offline soak (loopback only) | `npx tsx --env-file=.env scripts/soak-offline.ts --duration-min 120 --log <file.jsonl>` |
+| Offline soak (loopback only; dev-only tool, not in the runtime image) | `npx tsx --env-file=.env demo/soak-offline.ts --duration-min 120 --log <file.jsonl>` |
 
 Rules that stay in force: no `docker compose down -v` or volume deletion without asking; the scheduler
 (`P32_SCHEDULER_ENABLED`) is controlled by the owner; no live SEC or company-website requests without explicit approval
@@ -67,9 +67,10 @@ and a request cap; abort on SEC 403 or repeated 429; no automatic retries in liv
 1. `64:ff9b::/96`: decode the embedded IPv4 and apply the IPv4 rules, or keep rejecting the whole range? Today it is rejected, so
    production needs direct IPv4 egress and a resolver without DNS64.
 2. `robots_reason` plumbing in `src/fetch/proxy.ts` and `src/fetch/safe-fetch.ts` (metadata only; owner approved keeping it).
-3. Test child processes inherit the full environment (`...process.env`, 8 sites, `docs/hardening-audit.md` section 5).
-4. `.env.example` history (commits `445d88c`, `7bce926`, `6144531`): **pending owner check** that it held placeholders only. It was not read in Phase 11.
-5. `scripts/soak-offline.ts` is a second token-creating path (inserts a temporary caller directly into `fetch.api_tokens`, outside `create-token.ts`) and ships in the runtime image through `dist/scripts/`. The owner decides whether to exclude it from the image.
+3. Test child-process environment allowlist: the eight `...process.env` spreads were replaced by `buildChildProcessEnv()` in `src/config.ts` (a security-sensitive file; read the helper and `tests/child-env.test.ts`). Details in `docs/hardening-audit.md` section 5.
+4. `demo/soak-offline.ts` is a second token-creating path (inserts a temporary caller directly into `fetch.api_tokens`, outside `create-token.ts`). It lives in `demo/`, outside the build, and was verified absent from the runtime image's `dist/`; confirm a dev-only tool that writes tokens is acceptable.
+
+Resolved: the `.env.example` history (commits `445d88c`, `7bce926`, `6144531`) was checked by the owner: placeholders only (`dev_*_change_me`), no rotation needed.
 
 **Still PENDING or UNVERIFIED:**
 - **arm64 runtime boot.** The Playwright image manifest lists `linux/arm64`, but nothing was booted on an arm64 host (this machine is not arm64). Must be booted before deploy.
@@ -79,7 +80,7 @@ and a request cap; abort on SEC 403 or repeated 429; no automatic retries in liv
 - **Weekly rebuild index** (`master.YYYYMMDD.idx` / full index) never run live.
 - **`-index.json` fallback** and rare Form D shapes (`aggregateNetAssetValueRange`, multi-issuer) never seen live.
 - **Layer 3 egress rules** are the owner's job at deploy time.
-- **Real-site latency, memory and Chromium recycle behaviour under load are unmeasured.** Part 2 of the soak was skipped by owner decision; recycling was proven offline with low thresholds injected in code (`tests/fetch-api.test.ts`).
+- **Real-site latency, memory and Chromium recycle behaviour under load are unmeasured.** Part 2 of the soak was skipped by owner decision; recycling was proven offline with low thresholds injected in code (`tests/fetch-api.test.ts`). The 80-minute local soak is the local result; **a soak with Chromium rendering real sites is required on the deploy host** (`docs/metrics-report.md`).
 - **Metrics targets that need live data** (30 days ingested, 600 events, parse rate at volume, verified-domain rate and precision, unattended collector): see `docs/metrics-report.md`.
 
 ## 5. Section 8 open decisions (owner decides; current assumptions only)

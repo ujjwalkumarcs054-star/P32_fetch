@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { buildChildProcessEnv, loadConfig } from '../src/config.js';
 import { diffTexts } from '../src/fetch/diff.js';
 import { extractContent } from '../src/fetch/extract.js';
 import { filterNoise } from '../src/fetch/noise.js';
@@ -145,6 +145,8 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
   it('never leaks DATABASE_URL or config values in stdout/stderr of scripts/ on failure', { timeout: 30_000 }, async () => {
     const execFileAsync = promisify(execFile);
     const fakeDbUrl = 'postgres://user:cli_super_secret_pw@127.0.0.1:1/bad_db';
+    // Fake (non-routable) contact so the SEC scripts get past their own config check and reach the fake-DB failure.
+    const fakeSecUserAgent = 'FetchServiceTest test-contact@example.invalid';
 
     const scriptCalls: Array<{ args: string[]; extraEnv?: Record<string, string>; forbidden: string[] }> = [
       {
@@ -158,12 +160,12 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
       },
       {
         args: ['--import', 'tsx', path.resolve('scripts/collect-p32.ts')],
-        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl },
+        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl, SEC_USER_AGENT: fakeSecUserAgent },
         forbidden: ['cli_super_secret_pw', fakeDbUrl],
       },
       {
         args: ['--import', 'tsx', path.resolve('scripts/backfill-p32.ts'), '--since', '2026-10-01', '--until', '2026-10-02'],
-        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl },
+        extraEnv: { SIGNALS_DATABASE_URL: fakeDbUrl, SEC_USER_AGENT: fakeSecUserAgent },
         forbidden: ['cli_super_secret_pw', fakeDbUrl],
       },
       {
@@ -183,11 +185,11 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
       let exitCode = 0;
       try {
         const res = await execFileAsync(process.execPath, call.args, {
-          env: {
-            ...process.env,
+          // Explicit allowlist only: no `.env` secret is forwarded to the child.
+          env: buildChildProcessEnv({
             DATABASE_URL: fakeDbUrl,
             ...(call.extraEnv ?? {}),
-          },
+          }),
           timeout: 10_000,
         });
         stdout = res.stdout;

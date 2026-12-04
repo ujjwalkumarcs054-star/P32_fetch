@@ -9,7 +9,7 @@ not re-measured), `[SEC-LIVE]` / `[WEB-LIVE]` need approval and a request cap an
 
 | Spec section 5 target | Tag | Status |
 |---|---|---|
-| Zero SSRF-suite regressions | `[OFFLINE]` | **Met**: host 274/274 and Playwright image 274/274 tests pass; `ssrf.test.ts` 190 cases pass, same hostile list in static and render |
+| Zero SSRF-suite regressions | `[OFFLINE]` | **Met**: host 276/276 and Playwright image 276/276 tests pass (final run); `ssrf.test.ts` 190 cases pass, same hostile list in static and render |
 | Zero duplicate accession numbers | `[DB SNAPSHOT]` | **Met on the snapshot**: 2505 rows, 2505 distinct accessions (and a UNIQUE constraint) |
 | No crash loop or out-of-memory event | `[OFFLINE]` partial | **No OOM and no restart loop in 80 valid soak minutes**, but only idle Node plus API traffic; **Chromium never ran in the soak** (see section 4) |
 | At least 2 consumers on separate tokens | `[DB SNAPSHOT]` | **Not evidenced in the DB**: only `p32` and `p32-ops` exist (the change-monitor demo uses in-memory tokens) |
@@ -26,8 +26,8 @@ not re-measured), `[SEC-LIVE]` / `[WEB-LIVE]` need approval and a request cap an
 
 | Run | Result |
 |---|---|
-| Host: `npx vitest run` | 14 files, **274 tests passed** |
-| Playwright image (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`) | 14 files, **274 tests passed** |
+| Host: `npx vitest run` | 14 files, 274 tests passed; after the env-allowlist follow-up **15 files, 276 tests passed** |
+| Playwright image (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`) | 14 files, 274 tests passed; after the follow-up **15 files, 276 tests passed** |
 | `npm run typecheck` | clean |
 | `npm audit --omit=dev` (read-only) | `found 0 vulnerabilities` |
 
@@ -49,7 +49,7 @@ network or real-site latency. Do not quote these as production numbers.
 
 ## 4. Offline compose soak (part 1) `[OFFLINE]`
 
-Method: `scripts/soak-offline.ts` against the running compose `app` on loopback only (image rebuilt from HEAD with `up --build`;
+Method: `demo/soak-offline.ts` (first run from `scripts/`, moved to `demo/` afterwards so it is not in the runtime image) against the running compose `app` on loopback only (image rebuilt from HEAD with `up --build`;
 all layers were cached, so the image already matched the source). A temporary caller `soak-offline` was created and removed at
 the end of each run (confirmed: only `p32` and `p32-ops` remain). Offline guarantee: the only fetch targets were hostile URLs
 that the service rejects before any network access (IP literals, `localhost`, non-http schemes, URL credentials, odd ports and
@@ -105,6 +105,13 @@ Same script; the kill step was replaced by sending `SIGTERM` to the app's own pr
   `fetch_browser_recycles_total` stayed 0). The memory numbers are idle Node plus API traffic. Memory under real Chromium load,
   3 GiB headroom, recycle behaviour and real latency are **unmeasured** and need soak part 2 (live, skipped by owner decision).
 - The host is Windows with Docker Desktop, not the arm64 target; timings and memory will differ there.
+
+### Scope decision (owner, 2026-12-04)
+**No new 2-hour soak will be run locally.** The 80-minute local soak above (60 valid minutes of run A plus the 20-minute run B) is
+**the local result**. It covers idle Node plus API traffic against hostile and denylisted URLs, container restart behaviour and
+secret hygiene. **A soak with Chromium rendering real sites is required on the deploy host** before the service is relied on:
+real-site latency, memory under Chromium load against the 3 GiB limit, and the 200-page / 30-minute recycle behaviour under real
+traffic are all unmeasured and must be measured there (live requests, so with explicit approval and a request cap).
 
 ## 5. Dev database snapshot `[DB SNAPSHOT]` (read-only queries, no new data)
 

@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { AppConfig } from '../src/config.js';
+import { buildChildProcessEnv, type AppConfig } from '../src/config.js';
 import { createPgUsageLimiter } from '../src/fetch/rate-limit.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
@@ -360,15 +360,11 @@ describe('Phase 4: /metrics and /v1/usage', { timeout: 60_000 }, () => {
   it('refuses to start server process when METRICS_TOKEN is missing or empty', async () => {
     const execFileAsync = promisify(execFile);
     for (const badMetricsToken of [undefined, '', '   ']) {
-      const env: Record<string, string | undefined> = {
-        ...process.env,
+      // Allowlist only; an undefined METRICS_TOKEN is simply absent from the child environment.
+      const env = buildChildProcessEnv({
         DATABASE_URL: `postgres://fetch_user:${secretDbPassword}@127.0.0.1:1/fetch_service`,
-      };
-      if (badMetricsToken === undefined) {
-        delete env['METRICS_TOKEN'];
-      } else {
-        env['METRICS_TOKEN'] = badMetricsToken;
-      }
+        METRICS_TOKEN: badMetricsToken,
+      });
 
       let exitCode = 0;
       let combined = '';

@@ -134,6 +134,55 @@ export function loadTestDbUrls(env: NodeJS.ProcessEnv = process.env): TestDbUrls
   return { migrationDatabaseUrl, signalsDatabaseUrl, signalsRoDatabaseUrl, fetchDatabaseUrl };
 }
 
+/**
+ * OS-level variables a spawned test child (node, npx, tsx) needs to run. Everything else, in particular
+ * every application secret loaded from `.env` (METRICS_TOKEN, SEC_USER_AGENT, SLACK_ALERT_WEBHOOK_URL,
+ * DB URLs and role passwords), is deliberately NOT forwarded. Compared case-insensitively (Windows `Path`).
+ */
+const CHILD_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
+  'path',
+  'pathext',
+  'systemroot',
+  'windir',
+  'comspec',
+  'temp',
+  'tmp',
+  'tmpdir',
+  'home',
+  'userprofile',
+  'appdata',
+  'localappdata',
+  'programdata',
+  'programfiles',
+  'programfiles(x86)',
+  'lang',
+  'lc_all',
+]);
+
+/**
+ * Environment for a child process spawned by a test: the allowlisted OS variables from `env`, plus the
+ * explicitly named `extra` variables (entries with an undefined value are omitted). Replaces
+ * `{ ...process.env, ... }`, which handed every `.env` secret to the child. Test-only use; kept in this
+ * file because `src/config.ts` is the only place that reads `process.env`.
+ */
+export function buildChildProcessEnv(
+  extra: Record<string, string | undefined> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && CHILD_ENV_ALLOWLIST.has(key.toLowerCase())) {
+      out[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
 export function loadMigrationConfig(env: NodeJS.ProcessEnv = process.env): MigrationConfig {
   const migrationDatabaseUrl = env['MIGRATION_DATABASE_URL']?.trim();
   if (!migrationDatabaseUrl) {

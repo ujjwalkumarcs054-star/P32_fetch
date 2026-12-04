@@ -6,7 +6,10 @@
  * domains which are rejected by name before DNS or robots.txt). No sec.gov, no company website.
  *
  * Run (secrets come only from .env through src/config.ts; nothing secret is printed):
- *   npx tsx --env-file=.env scripts/soak-offline.ts --duration-min 120 --log <path.jsonl>
+ *   npx tsx --env-file=.env demo/soak-offline.ts --duration-min 120 --log <path.jsonl>
+ *
+ * Dev-only tool: it lives in `demo/` on purpose, outside `scripts/`, so it is not compiled into `dist/`
+ * and is not part of the runtime image (it inserts a temporary token directly into "fetch".api_tokens).
  *
  * It creates a temporary caller token `soak-offline` (hash only in DB, raw token only in memory) and
  * removes (or revokes) it at the end. It never enables the P32 scheduler and never touches volumes.

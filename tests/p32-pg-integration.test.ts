@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { MockAgent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildChildProcessEnv } from '../src/config.js';
 import {
   collectDays,
   COLLECTOR_ADVISORY_LOCK_ID,
@@ -600,11 +601,10 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
           process.execPath,
           ['--import', 'tsx', path.resolve('src/server.ts')],
           {
-            env: {
-              ...process.env,
+            env: buildChildProcessEnv({
               DATABASE_URL: unmigFetchUrl.toString(),
               METRICS_TOKEN: 'dummy_metrics_token_for_startup_test',
-            },
+            }),
             timeout: 10_000,
           },
         );

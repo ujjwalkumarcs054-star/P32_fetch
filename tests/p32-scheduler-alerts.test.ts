@@ -4,7 +4,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
-import { type AppConfig, loadConfig, validateSlackWebhookUrl } from '../src/config.js';
+import {
+  type AppConfig,
+  buildChildProcessEnv,
+  loadConfig,
+  validateSlackWebhookUrl,
+} from '../src/config.js';
 import { sendSlackAlert } from '../src/p32/alerts.js';
 import {
   collectDays,
@@ -140,11 +145,11 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
         ['tsx', 'scripts/collect-p32.ts', '--day', '2026-02-30', '--max-requests', '10'],
         {
           shell: process.platform === 'win32',
-          env: {
-            ...process.env,
+          env: buildChildProcessEnv({
             DATABASE_URL: 'postgres://u:SECRET_DB_PASS@127.0.0.1:5432/db',
             SIGNALS_DATABASE_URL: 'postgres://s:SECRET_DB_PASS@127.0.0.1:5432/db',
-          },
+            SEC_USER_AGENT: 'FetchServiceTest test-contact@example.invalid',
+          }),
           timeout: 15_000,
         },
       );
@@ -159,11 +164,10 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
     // Running scripts/p32-scheduler.ts with P32_SCHEDULER_ENABLED=false logs once and exits 0 cleanly
     const res = await execFileAsync('npx', ['tsx', 'scripts/p32-scheduler.ts'], {
       shell: process.platform === 'win32',
-      env: {
-        ...process.env,
+      env: buildChildProcessEnv({
         DATABASE_URL: 'postgres://u:p@127.0.0.1:5432/db',
         P32_SCHEDULER_ENABLED: 'false',
-      },
+      }),
       timeout: 15_000,
     });
     expect(res.stdout).toContain('P32 scheduler disabled (P32_SCHEDULER_ENABLED=false); exiting.');
@@ -768,11 +772,10 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
         ['tsx', 'scripts/reset-permanent-failures.ts', '--all'],
         {
           shell: process.platform === 'win32',
-          env: {
-            ...process.env,
+          env: buildChildProcessEnv({
             DATABASE_URL: db.fetchUrl,
             SIGNALS_DATABASE_URL: db.signalsUrl,
-          },
+          }),
           timeout: 15_000,
         },
       );
@@ -796,11 +799,10 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
           ['tsx', 'scripts/reset-permanent-failures.ts', '--accession', 'not-valid'],
           {
             shell: process.platform === 'win32',
-            env: {
-              ...process.env,
+            env: buildChildProcessEnv({
               DATABASE_URL: db.fetchUrl,
               SIGNALS_DATABASE_URL: db.signalsUrl,
-            },
+            }),
             timeout: 15_000,
           },
         );

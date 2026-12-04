@@ -5,7 +5,12 @@ import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
-import { loadConfig, loadMigrationConfig, SEC_HARD_MAX_RPS } from '../src/config.js';
+import {
+  buildChildProcessEnv,
+  loadConfig,
+  loadMigrationConfig,
+  SEC_HARD_MAX_RPS,
+} from '../src/config.js';
 import {
   buildDailyIndexUrl,
   createMemoryTestRateGate,
@@ -629,10 +634,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
         process.execPath,
         ['--import', 'tsx', path.resolve('scripts/migrate.ts')],
         {
-          env: {
-            ...process.env,
-            MIGRATION_DATABASE_URL: fakeMigUrl,
-          },
+          env: buildChildProcessEnv({ MIGRATION_DATABASE_URL: fakeMigUrl }),
           timeout: 10_000,
         },
       );
