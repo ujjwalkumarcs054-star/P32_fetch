@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { buildChildProcessEnv } from '../src/config.js';
 import {
   formatPrecisionSampleCsv,
   formatPrecisionScoreReport,
@@ -235,9 +236,11 @@ describe('Phase 9: Precision Sample Exporter & Scorer', { timeout: 90_000 }, () 
       let failed = false;
       let stderr = '';
       try {
-        await execFileAsync('npx', ['tsx', 'scripts/score-precision-sample.ts', '--file', badPath], {
-          shell: process.platform === 'win32',
-        });
+        await execFileAsync(
+          process.execPath,
+          ['--import', 'tsx', 'scripts/score-precision-sample.ts', '--file', badPath],
+          { env: buildChildProcessEnv() },
+        );
       } catch (err) {
         failed = true;
         stderr = (err as { stderr?: string }).stderr ?? '';
@@ -277,10 +280,10 @@ describe('Phase 9: Precision Sample Exporter & Scorer', { timeout: 90_000 }, () 
       await fs.writeFile(excelPath, excelCsv, 'utf8');
 
       const cliRes = await execFileAsync(
-        'npx',
-        ['tsx', 'scripts/score-precision-sample.ts', '--file', excelPath, '--json'],
+        process.execPath,
+        ['--import', 'tsx', 'scripts/score-precision-sample.ts', '--file', excelPath, '--json'],
         {
-          shell: process.platform === 'win32',
+          env: buildChildProcessEnv(),
           timeout: 15_000,
         },
       );

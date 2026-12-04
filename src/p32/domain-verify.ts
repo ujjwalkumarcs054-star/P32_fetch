@@ -273,7 +273,11 @@ export interface VerifyDomainsReport {
 const VALID_ROBOTS_REASON_SET = new Set<string>(ROBOTS_BLOCK_REASONS);
 
 function isRobotsUnreachableReason(reason: RobotsBlockReason | undefined): boolean {
-  return reason === 'robots_timeout' || reason === 'robots_connection_error';
+  return (
+    reason === 'robots_timeout' ||
+    reason === 'robots_connection_error' ||
+    reason === 'robots_too_large'
+  );
 }
 
 function classifyFetchOutcomeCategory(page: FetchServicePageResult): {

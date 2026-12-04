@@ -14,7 +14,7 @@ Tags: `[OFFLINE]` = done offline in this phase. `[NOT CHECKED]` = could not be c
 | # | Item | Status |
 |---|---|---|
 | 1 | **`64:ff9b::/96` decode question** (`src/fetch/ssrf.ts`). Whether to decode the embedded IPv4 inside RFC 6052 NAT64 addresses and apply the IPv4 rules, instead of rejecting the whole range. Today the whole range is blocked, so the production host must have direct IPv4 egress and a resolver without DNS64 (decisions.md, Phase 8). | **OPEN.** No change made. Needs a senior decision before deploy. |
-| 2 | **`robots_reason` plumbing in `src/fetch/proxy.ts` and `src/fetch/safe-fetch.ts`** (commit `8b236ff`). Metadata only: the proxy tags denylist/robots blocks with a `robotsReason` and adds `robots_reason` to its 403 body; `safe-fetch.ts` passes `'denylist'` on the redirect-hop denylist error and `upstreamStatus` on `blocked_by_site`. `browser-pool.ts` and `extract.ts` only carry the value through. | Owner approved keeping it; **senior review required before any deploy** (decisions.md:161). |
+| 2 | **`robots_reason` plumbing in `src/fetch/proxy.ts` and `src/fetch/safe-fetch.ts`** (commit `8b236ff`). Metadata only: the proxy tags denylist/robots blocks with a `robotsReason` and adds `robots_reason` to its 403 body; `safe-fetch.ts` passes `'denylist'` on the redirect-hop denylist error and `upstreamStatus` on `blocked_by_site`. `browser-pool.ts` and `extract.ts` only carry the value through. | Owner approved keeping it; **senior review required before any deploy** (decisions.md:161). Pre-review cleanup added one more reporting-only change in `src/fetch/robots.ts`: a too-large robots.txt is labelled `robots_too_large` (migration 012). Allow/deny behaviour is unchanged (still fail-closed 403); the reviewer should confirm that. |
 | 3 | **Test child-process environment allowlist** (`buildChildProcessEnv()` in `src/config.ts`; section 5). The 8 test sites used to spread the whole `process.env` into children, and `loadTestDbUrls()` calls `process.loadEnvFile('.env')`, so every `.env` value was handed to the spawned scripts. Now only an allowlist of OS variables plus the named test variables is passed. `src/config.ts` is a security-sensitive file, so the helper itself needs a reviewer. | **Mitigated** (owner instruction, Phase 11 follow-up). Senior to read the helper in `src/config.ts` and `tests/child-env.test.ts`. |
 | 4 | **`demo/soak-offline.ts` is a second token-creating code path** (auth-adjacent, spec 0.10). Spec 2.1 says tokens are created only by `scripts/create-token.ts`; this tool inserts a temporary `soak-offline` row directly into `"fetch".api_tokens` (scopes `signals:read` and `signals:ops`, all modes, 600 rpm) and removes it at the end. It was first in `scripts/` and would have shipped in the runtime image. | **Mitigated** (owner instruction): moved to `demo/`, outside the build, and verified absent from the runtime image's `dist/` (section 2). Still a dev-only tool that writes tokens; senior to confirm that is acceptable. |
 
@@ -64,8 +64,9 @@ returns nothing, and a whole-image `find / -iname "*soak*"` (outside `node_modul
 | `tests/ssrf.test.ts` on the host `[OFFLINE]` | 190 cases, all passing (verbose run, before this phase's full run) |
 | Spec 2.4 acceptance, 40 or more hostile URLs | Met: a guard test asserts `HOSTILE_CASES` has at least 40 entries |
 | Static **and** render parity | Confirmed: the same `HOSTILE_CASES` table feeds `it.each` at `tests/ssrf.test.ts:226` (static), `:236` (route) and `:624` (render mode). No test added |
-| Full suite on the host `[OFFLINE]` | 274 tests passed before the follow-up; **15 files, 276 tests passed** after the env-allowlist change (`tests/child-env.test.ts` added) |
-| Full suite in the Playwright image `[OFFLINE]` | 274 tests passed before the follow-up; **15 files, 276 tests passed** after (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`) |
+| Full suite on the host `[OFFLINE]` | 274 tests passed before the follow-ups; 276 after the env-allowlist change; **16 files, 277 tests passed** in the final pre-review run (`child-env` and `migration-012` tests added) |
+| Full suite in the Playwright image `[OFFLINE]` | 274, then 276; **16 files, 277 tests passed** in the final pre-review run (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`, Node v26.14.0) |
+| Same suite on Node 22 | **Not run** (the throwaway-image build was interrupted; see `decisions.md`, "Phase 11 Pre-Review Cleanup") |
 | Running compose app, hostile URLs (soak part 1) `[OFFLINE]` | 2240 probes in the valid soak windows (1680 + 560), every one rejected with HTTP 4xx (`blocked_address`, `bad_scheme`, or `robots_disallowed` with reason `denylist`); 0 rows with a 2xx status in `fetch_logs` for the soak caller. Details and the soak's limits in `docs/metrics-report.md` |
 
 ---
@@ -84,7 +85,7 @@ Method and result per check. Matched values were **never printed**; history scan
 | F6 | **Git history scan: Slack webhook** `[OFFLINE]` | Matches in 2 files (`demo/p32-phase10-demo.ts`, `tests/p32-scheduler-alerts.test.ts`). **0** real-shaped webhook URLs (`T…/B…/20+ chars`) at `HEAD`, so these are fixtures. |
 | F7 | **Git history scan: caller tokens (`nkf_…`)** `[OFFLINE]` | 0 files. |
 | F8 | **`.env` ever committed** `[OFFLINE]` | No: no history for `.env` or `.env.local`; `.gitignore` lists `.env`, `exports/`, `*.log`. |
-| F9 | **`process.env` reads** `[OFFLINE]` | In `src/`, `scripts/`, `demo/`: only `src/config.ts` (the one mention in `safe-fetch.ts:73` is a comment). Tests: the 8 `...process.env` spreads found in the audit were replaced by `buildChildProcessEnv()` (section 5), so no test file reads `process.env` any more. |
+| F9 | **`process.env` reads** `[OFFLINE]` | In `src/`, `scripts/`, `demo/`: only `src/config.ts` (the one mention in `safe-fetch.ts:73` is a comment). Tests: the 8 `...process.env` spreads found in the audit were replaced by `buildChildProcessEnv()` (section 5). **Correction:** the audit also missed 2 spawn sites in `tests/p32-precision-csv.test.ts` that passed no `env` option and so inherited the whole environment implicitly; they were fixed in the pre-review cleanup. All 10 child-process spawn sites in the tests now use the allowlist, and `grep` finds no `process.env` in any test file. |
 | F10 | **`npm audit --omit=dev`** `[OFFLINE]`, read-only, queries the npm registry | `found 0 vulnerabilities`. No dependency changed. (Dev dependencies were omitted, so the earlier known `vitest` advisories are not re-checked here.) |
 | F11 | **Stored data minimisation** `[OFFLINE]` | `fetch_logs.requested_url` stores the full requested URL (spec 2.6, 90-day retention); a caller who passes a URL with a secret query string would have it stored. By spec; noted for the hand-over. Related-person names and `raw_xml` are not exposed by any API view (decisions.md, Phase 7). |
 | F12 | **Order of checks in `POST /v1/fetch`** `[OFFLINE]` | `routes.ts` runs the robots/denylist check before the SSRF vet. Observed on the running compose app (soak): IP literals and `localhost` return `blocked_address`, non-http schemes return `bad_scheme`, denylist domains return `robots_disallowed` (logged with `robots_reason = denylist`), with no 2xx result. I did not capture network traffic, so "no outbound request" rests on the check order in the code plus the all-4xx results. |
@@ -94,7 +95,7 @@ Method and result per check. Matched values were **never printed**; history scan
 
 ## 5. Test child processes and `process.env` (audit finding, then fixed in the Phase 11 follow-up)
 
-**Status: mitigated.** On owner instruction all eight sites now build the child environment with `buildChildProcessEnv()`
+**Status: mitigated.** On owner instruction all eight sites (plus two more found later, see the correction below) now build the child environment with `buildChildProcessEnv()`
 (`src/config.ts`): only an allowlist of OS variables (`PATH`/`Path`, `PATHEXT`, `SystemRoot`, `windir`, `ComSpec`, `TEMP`, `TMP`,
 `TMPDIR`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `LANG`, `LC_ALL`,
 case-insensitive) plus the named test variables each test passes. `tests/child-env.test.ts` shows that no application secret
@@ -102,6 +103,13 @@ case-insensitive) plus the named test variables each test passes. `tests/child-e
 (`diff.test.ts` collect/backfill, `p32-scheduler-alerts.test.ts` collect) now get a fake `SEC_USER_AGENT`
 (`FetchServiceTest test-contact@example.invalid`) so they still reach the fake-DB or invalid-day failure they test. `.env` was not
 read. The table below is the original finding, kept for the record.
+
+**Correction (pre-review cleanup).** This audit counted 8 spawn sites and missed 2 more: `tests/p32-precision-csv.test.ts` ran
+`scripts/score-precision-sample.ts` twice with no `env` option, and Node's `execFile` then passes the entire parent environment
+(including everything `loadTestDbUrls()` loaded from `.env`) to the child. That script does not use any secret, but the exposure
+was the same. Both calls now pass `buildChildProcessEnv()`. A search of `tests/` for `execFile`, `spawn`, `exec` and `fork` finds
+10 spawn sites, all using the allowlist, and no `process.env` in any test file. The same cleanup removed `shell: true` and `npx`
+from the 6 sites that used them (they now run `node --import tsx <script>`), which also removes the `DEP0190` deprecation warning.
 
 Original finding: all eight sites spread the whole environment into a child process. Because `loadTestDbUrls()`
 (`src/config.ts`) runs `process.loadEnvFile('.env')` when `MIGRATION_DATABASE_URL` is unset, the vitest process environment

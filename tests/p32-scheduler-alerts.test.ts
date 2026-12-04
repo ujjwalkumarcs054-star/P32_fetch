@@ -141,10 +141,9 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
     let collectBadErr = '';
     try {
       await execFileAsync(
-        'npx',
-        ['tsx', 'scripts/collect-p32.ts', '--day', '2026-02-30', '--max-requests', '10'],
+        process.execPath,
+        ['--import', 'tsx', 'scripts/collect-p32.ts', '--day', '2026-02-30', '--max-requests', '10'],
         {
-          shell: process.platform === 'win32',
           env: buildChildProcessEnv({
             DATABASE_URL: 'postgres://u:SECRET_DB_PASS@127.0.0.1:5432/db',
             SIGNALS_DATABASE_URL: 'postgres://s:SECRET_DB_PASS@127.0.0.1:5432/db',
@@ -162,8 +161,7 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
     expect(collectBadErr).not.toContain('SECRET_DB_PASS');
 
     // Running scripts/p32-scheduler.ts with P32_SCHEDULER_ENABLED=false logs once and exits 0 cleanly
-    const res = await execFileAsync('npx', ['tsx', 'scripts/p32-scheduler.ts'], {
-      shell: process.platform === 'win32',
+    const res = await execFileAsync(process.execPath, ['--import', 'tsx', 'scripts/p32-scheduler.ts'], {
       env: buildChildProcessEnv({
         DATABASE_URL: 'postgres://u:p@127.0.0.1:5432/db',
         P32_SCHEDULER_ENABLED: 'false',
@@ -768,10 +766,9 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
 
       // Test CLI script scripts/reset-permanent-failures.ts against throwaway DB (using signals_app URL & no secrets leaked)
       const cliOk = await execFileAsync(
-        'npx',
-        ['tsx', 'scripts/reset-permanent-failures.ts', '--all'],
+        process.execPath,
+        ['--import', 'tsx', 'scripts/reset-permanent-failures.ts', '--all'],
         {
-          shell: process.platform === 'win32',
           env: buildChildProcessEnv({
             DATABASE_URL: db.fetchUrl,
             SIGNALS_DATABASE_URL: db.signalsUrl,
@@ -795,10 +792,9 @@ describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics
       let cliErr = '';
       try {
         await execFileAsync(
-          'npx',
-          ['tsx', 'scripts/reset-permanent-failures.ts', '--accession', 'not-valid'],
+          process.execPath,
+          ['--import', 'tsx', 'scripts/reset-permanent-failures.ts', '--accession', 'not-valid'],
           {
-            shell: process.platform === 'win32',
             env: buildChildProcessEnv({
               DATABASE_URL: db.fetchUrl,
               SIGNALS_DATABASE_URL: db.signalsUrl,

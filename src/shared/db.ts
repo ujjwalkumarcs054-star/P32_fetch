@@ -242,7 +242,7 @@ export function createPool(connectionString: string): Pool {
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '011_fetch_logs_robots_reason.sql';
+export const LATEST_SCHEMA_MIGRATION = '012_fetch_logs_robots_too_large.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,

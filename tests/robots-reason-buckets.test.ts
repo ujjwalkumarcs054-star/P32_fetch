@@ -171,8 +171,8 @@ describe('robots_reason buckets (RobotsChecker, offline fixtures)', { timeout: 3
     expect(await reasonFor('reset')).toBe('robots_connection_error');
   });
 
-  it('robots.txt over the size cap (too_large) -> robots_connection_error (accepted heuristic)', async () => {
-    expect(await reasonFor('too_large')).toBe('robots_connection_error');
+  it('robots.txt over the size cap (too_large) -> robots_too_large (own bucket; still fail-closed 403)', async () => {
+    expect(await reasonFor('too_large')).toBe('robots_too_large');
   });
 
   it('hard denylist host -> denylist', async () => {

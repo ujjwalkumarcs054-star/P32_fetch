@@ -788,6 +788,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       { cik: '0000770006', norm: 'rob429', website: null, host: 'rob429.com', kind: 'http429' },
       { cik: '0000770007', norm: 'robtime', website: null, host: 'robtime.com', kind: 'timeout' },
       { cik: '0000770008', norm: 'robconn', website: null, host: 'robconn.com', kind: 'conn' },
+      { cik: '0000770009', norm: 'robbig', website: null, host: 'robbig.com', kind: 'too_large' },
     ] as const;
 
     const resolvable = new Set<string>();
@@ -819,6 +820,11 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
         p.intercept({ path: '/robots.txt', method: 'GET' }).replyWithError(
           Object.assign(new Error('connect ECONNREFUSED 93.184.216.34:443'), { code: 'ECONNREFUSED' }),
         );
+      } else if (sc.kind === 'too_large') {
+        // robots.txt over the 512 KB wire cap -> robots_too_large (reported as unreachable, still fail-closed)
+        p.intercept({ path: '/robots.txt', method: 'GET' }).reply(200, 'a'.repeat(600 * 1024), {
+          headers: { 'content-type': 'text/plain' },
+        });
       }
     }
 
@@ -878,16 +884,16 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       // Confidence results remain unchanged ('none' for every blocked/unreachable issuer)
       expect(report.verifiedCount).toBe(0);
       expect(report.guessCount).toBe(0);
-      expect(report.noneCount).toBe(8);
+      expect(report.noneCount).toBe(9);
       expect(report.aborted).toBe(false);
 
-      // Reporting splits real robots disallows (6) from unreachable robots timeouts/connection errors (2)
+      // Reporting splits real robots disallows (6) from unreachable robots timeouts/connection errors/too-large files (3)
       expect(report.robotsBlockedCount).toBe(6);
-      expect(report.unreachableCount).toBe(2);
+      expect(report.unreachableCount).toBe(3);
       expect(report.fetchOutcomesByCategory).toEqual({
         ok200: 0,
         robots: 6,
-        unreachable: 2,
+        unreachable: 3,
         blocked_address: 0,
         timeout: 0,
         other: 0,
@@ -901,13 +907,14 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
         robots_http_429: 1,
         robots_timeout: 1,
         robots_connection_error: 1,
+        robots_too_large: 1,
       });
 
       // Verify exact bounded enum values stored in "fetch".fetch_logs (zero URLs or bodies)
       const logRows = await db.fetchPool.query<{ requested_url: string; error_code: string; robots_reason: string | null }>(
         `SELECT requested_url, error_code, robots_reason FROM "fetch".fetch_logs ORDER BY requested_url`,
       );
-      expect(logRows.rows).toHaveLength(8);
+      expect(logRows.rows).toHaveLength(9);
       const byUrl = new Map(logRows.rows.map((r) => [r.requested_url, r.robots_reason]));
       expect(byUrl.get('https://uaagent.com/')).toBe('disallow_user_agent');
       expect(byUrl.get('https://starbot.com/')).toBe('disallow_wildcard');
@@ -917,6 +924,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       expect(byUrl.get('https://rob429.com/')).toBe('robots_http_429');
       expect(byUrl.get('https://robtime.com/')).toBe('robots_timeout');
       expect(byUrl.get('https://robconn.com/')).toBe('robots_connection_error');
+      expect(byUrl.get('https://robbig.com/')).toBe('robots_too_large');
 
       // CHECK constraint prevents storing free-form strings in robots_reason
       await expect(

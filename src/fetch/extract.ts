@@ -24,6 +24,7 @@ export const ROBOTS_BLOCK_REASONS = [
   'robots_http_other',
   'robots_timeout',
   'robots_connection_error',
+  'robots_too_large',
 ] as const;
 
 export type RobotsBlockReason = (typeof ROBOTS_BLOCK_REASONS)[number];

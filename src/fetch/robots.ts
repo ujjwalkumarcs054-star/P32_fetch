@@ -241,6 +241,10 @@ function classifyRobotsErrorReason(err: unknown): RobotsBlockReason {
       }
       return 'robots_http_401_403';
     }
+    // robots.txt over the 512 KB wire / 1 MB decompressed caps: its own bucket (reporting only; still fail-closed).
+    if (err.code === 'too_large') {
+      return 'robots_too_large';
+    }
     if (
       err.code === 'timeout' ||
       /timed out|timeout|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT/i.test(

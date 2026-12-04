@@ -43,8 +43,10 @@ with `signals:read` (the spec calls it `signals`).
   `timeout`, `too_large`, `blocked_by_site`, `rate_limited`, `pool_busy`, `render_failed`.
 - **`robots_reason` (additive, deviation from spec 2.2):** present only when `error` is `robots_disallowed`. Bounded values:
   `disallow_user_agent`, `disallow_wildcard`, `denylist`, `robots_http_401_403`, `robots_http_429`, `robots_http_5xx`,
-  `robots_http_other`, `robots_timeout`, `robots_connection_error`. Consumers that read only `error` and `message` are unaffected.
-  `robots_timeout` and `robots_connection_error` mean the robots.txt file could not be read (the request still fails closed); do
+  `robots_http_other`, `robots_timeout`, `robots_connection_error`, `robots_too_large` (added by migration 012). Consumers that
+  read only `error` and `message` are unaffected.
+  `robots_timeout`, `robots_connection_error` and `robots_too_large` mean the robots.txt file could not be read or was over the
+  512 KB size cap (the request still fails closed); do
   not count them as the site refusing.
 - **`blocked_by_site`:** a 403, 429 or bot challenge from the target. **Do not retry** (spec 0.8). Back off at the consumer level.
 - **`rate_limited` / `pool_busy`:** HTTP 429 with `Retry-After`. Honour it. The service allows at most 1 request per 2 s per

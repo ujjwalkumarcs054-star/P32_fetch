@@ -9,7 +9,7 @@ not re-measured), `[SEC-LIVE]` / `[WEB-LIVE]` need approval and a request cap an
 
 | Spec section 5 target | Tag | Status |
 |---|---|---|
-| Zero SSRF-suite regressions | `[OFFLINE]` | **Met**: host 276/276 and Playwright image 276/276 tests pass (final run); `ssrf.test.ts` 190 cases pass, same hostile list in static and render |
+| Zero SSRF-suite regressions | `[OFFLINE]` | **Met**: host 277/277 and Playwright image 277/277 tests pass (final pre-review run); `ssrf.test.ts` 190 cases pass, same hostile list in static and render |
 | Zero duplicate accession numbers | `[DB SNAPSHOT]` | **Met on the snapshot**: 2505 rows, 2505 distinct accessions (and a UNIQUE constraint) |
 | No crash loop or out-of-memory event | `[OFFLINE]` partial | **No OOM and no restart loop in 80 valid soak minutes**, but only idle Node plus API traffic; **Chromium never ran in the soak** (see section 4) |
 | At least 2 consumers on separate tokens | `[DB SNAPSHOT]` | **Not evidenced in the DB**: only `p32` and `p32-ops` exist (the change-monitor demo uses in-memory tokens) |
@@ -26,8 +26,8 @@ not re-measured), `[SEC-LIVE]` / `[WEB-LIVE]` need approval and a request cap an
 
 | Run | Result |
 |---|---|
-| Host: `npx vitest run` | 14 files, 274 tests passed; after the env-allowlist follow-up **15 files, 276 tests passed** |
-| Playwright image (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`) | 14 files, 274 tests passed; after the follow-up **15 files, 276 tests passed** |
+| Host: `npx vitest run` | 14 files, 274 tests passed; after the env-allowlist follow-up 15 files, 276; final pre-review run **16 files, 277 tests passed** |
+| Playwright image (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`) | 14 files, 274 tests passed; then 276; final pre-review run **16 files, 277 tests passed** |
 | `npm run typecheck` | clean |
 | `npm audit --omit=dev` (read-only) | `found 0 vulnerabilities` |
 

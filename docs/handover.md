@@ -52,9 +52,9 @@ and a request cap; abort on SEC 403 or repeated 429; no automatic retries in liv
 
 ## 3. Known limits and deviations from the spec
 
-- **Node version.** The Playwright base image bundles Node v26.14.0, not Node 22 as the spec's stack line says (decisions.md, Day-1 check).
+- **Node version.** The Playwright base image bundles Node v26.14.0, not Node 22 as the spec's stack line says (decisions.md, Day-1 check). A check of the suite on Node 22 was attempted in the pre-review cleanup but **not completed**, so there is no Node 22 result; the production Node version was not changed and moving it is the owner's decision.
 - **`robots_reason` in the error body.** Additive field on `POST /v1/fetch` errors; documented in `docs/consumer-wiring.md`.
-- **robots.txt `too_large`** is reported as `robots_connection_error` (accepted heuristic, still fail-closed).
+- **robots.txt `too_large`** has its own `robots_reason`, `robots_too_large` (migration 012, Phase 11 pre-review cleanup); it is still fail-closed and still reported as `unreachable` in domain-verify.
 - **Static result shape** `{url,status,headers,contentType,body,bytes}` exists only as an in-process field, not over HTTP.
 - **Browser flags.** No `--no-sandbox`, no `--disable-web-security`; Chromium runs as non-root `pwuser`.
 - **`domain-verify` CLI defaults** are `--limit 45`, `--max-fetch-calls 150`; the library's own default cap is 50 calls per run.
@@ -67,13 +67,13 @@ and a request cap; abort on SEC 403 or repeated 429; no automatic retries in liv
 1. `64:ff9b::/96`: decode the embedded IPv4 and apply the IPv4 rules, or keep rejecting the whole range? Today it is rejected, so
    production needs direct IPv4 egress and a resolver without DNS64.
 2. `robots_reason` plumbing in `src/fetch/proxy.ts` and `src/fetch/safe-fetch.ts` (metadata only; owner approved keeping it).
-3. Test child-process environment allowlist: the eight `...process.env` spreads were replaced by `buildChildProcessEnv()` in `src/config.ts` (a security-sensitive file; read the helper and `tests/child-env.test.ts`). Details in `docs/hardening-audit.md` section 5.
+3. Test child-process environment allowlist: all ten child-process spawn sites in the tests (eight explicit `...process.env` spreads plus two in `p32-precision-csv.test.ts` that inherited the environment implicitly) now use `buildChildProcessEnv()` in `src/config.ts` (a security-sensitive file; read the helper and `tests/child-env.test.ts`). Details in `docs/hardening-audit.md` section 5.
 4. `demo/soak-offline.ts` is a second token-creating path (inserts a temporary caller directly into `fetch.api_tokens`, outside `create-token.ts`). It lives in `demo/`, outside the build, and was verified absent from the runtime image's `dist/`; confirm a dev-only tool that writes tokens is acceptable.
 
 Resolved: the `.env.example` history (commits `445d88c`, `7bce926`, `6144531`) was checked by the owner: placeholders only (`dev_*_change_me`), no rotation needed.
 
 **Still PENDING or UNVERIFIED:**
-- **arm64 runtime boot.** The Playwright image manifest lists `linux/arm64`, but nothing was booted on an arm64 host (this machine is not arm64). Must be booted before deploy.
+- **arm64 runtime boot.** The Playwright image manifest lists `linux/arm64`, but nothing was booted on an arm64 host (this machine is not arm64). A local QEMU-emulated build was started and cancelled on the owner's instruction, so there is no arm64 result of any kind: the check is deferred to the real arm64 host and must be done before deploy.
 - **`BOT_INFO_URL`** points to a temporary personal GitHub Pages page with a personal contact; it must move to a company domain and mailbox before production.
 - **Related-person retention** ("keep with filing for now, revisit before deploy").
 - **Hard denylist** was seeded in Phase 3; the owner will revisit before deploy.
@@ -98,6 +98,7 @@ Resolved: the `.env.example` history (commits `445d88c`, `7bce926`, `6144531`) w
 ## 6. Where to look
 
 - `docs/decisions.md`: every assumption, UNVERIFIED finding and deviation.
+- `docs/review-guide.md`: what to review first and in what order, with the covering tests and the commands.
 - `docs/hardening-audit.md`: Phase 11 audit and the senior-review list.
 - `docs/consumer-wiring.md`: how to connect a consumer.
 - `docs/metrics-report.md`: what was measured offline, what needs live data, soak results.
