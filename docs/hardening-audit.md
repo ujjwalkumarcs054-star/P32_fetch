@@ -66,7 +66,7 @@ returns nothing, and a whole-image `find / -iname "*soak*"` (outside `node_modul
 | Static **and** render parity | Confirmed: the same `HOSTILE_CASES` table feeds `it.each` at `tests/ssrf.test.ts:226` (static), `:236` (route) and `:624` (render mode). No test added |
 | Full suite on the host `[OFFLINE]` | 274 tests passed before the follow-ups; 276 after the env-allowlist change; **16 files, 277 tests passed** in the final pre-review run (`child-env` and `migration-012` tests added) |
 | Full suite in the Playwright image `[OFFLINE]` | 274, then 276; **16 files, 277 tests passed** in the final pre-review run (throwaway container, source mounted read-only, `--user pwuser`, no `--no-sandbox`, Node v26.14.0) |
-| Same suite on Node 22 | **Not run** (the throwaway-image build was interrupted; see `decisions.md`, "Phase 11 Pre-Review Cleanup") |
+| Same suite on Node 22 | **Not run**: no test ever ran on Node 22 (the throwaway-image attempt was stopped by the owner; see `decisions.md`, "Phase 11 Pre-Review Cleanup") |
 | Running compose app, hostile URLs (soak part 1) `[OFFLINE]` | 2240 probes in the valid soak windows (1680 + 560), every one rejected with HTTP 4xx (`blocked_address`, `bad_scheme`, or `robots_disallowed` with reason `denylist`); 0 rows with a 2xx status in `fetch_logs` for the soak caller. Details and the soak's limits in `docs/metrics-report.md` |
 
 ---
