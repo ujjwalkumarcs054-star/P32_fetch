@@ -334,15 +334,15 @@ export async function storeParsedFormD(
 }
 
 /**
- * Default feed count helper: counts new non-fund Form D notices only
- * (excludes amendments, funds, orphan stubs, and index-deleted rows).
+ * Default feed count helper: counts ROUNDS (one per root Form D), never filings
+ * (excludes amendments, funds, orphan rounds, and index-deleted rounds). Uses the same
+ * funding_rounds_v definition as the feed, so a D with any number of D/As counts once.
  */
 export async function countNewNonFundEvents(pool: Pool): Promise<number> {
   const res = await pool.query<{ cnt: number }>(
     `SELECT COUNT(*)::int AS cnt
-     FROM "signals".funding_events
-     WHERE form_type = 'D'
-       AND NOT orphan_amendment
+     FROM "signals".funding_rounds_v
+     WHERE NOT orphan_amendment
        AND NOT is_fund
        AND NOT deleted_in_sec_index`,
   );

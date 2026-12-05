@@ -119,8 +119,8 @@ From earlier approved runs, not from this phase.
 
 | Item | Value |
 |---|---|
-| `signals.funding_events` rows / distinct accessions | 2505 / 2505 |
-| `D` (not orphan) / `D/A` / orphan stubs | 1269 / 631 / 605 |
+| `signals.funding_events` rows / distinct accessions (**filings**, not rounds) | 2505 / 2505 |
+| `D` (not orphan; one per round, so this is the **round** count) / `D/A` (revisions) / orphan stubs | 1269 / 631 / 605 |
 | `is_fund` / `looks_like_vehicle` rows | 1627 / 1983 (overlapping) |
 | Non-vehicle `D` rows (not fund, not vehicle, not orphan) | 358 (target at least 600) |
 | Distinct index days; filed dates | 8; 2026-10-06 to 2026-12-01 (target at least 30 days) |

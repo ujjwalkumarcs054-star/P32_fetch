@@ -53,6 +53,12 @@ with `signals:read` (the spec calls it `signals`).
   target domain across all callers.
 - **`robots_disallowed`:** final; there is no override.
 - Use `mode: "static"` unless the page is a JavaScript shell; render is limited to 2 concurrent contexts with a queue of 10.
+- **`mode: "auto"` switches to render only on a near-empty JavaScript shell** (or when a screenshot is requested). The rule
+  (`isEmptyJsShell`, `src/fetch/extract.ts`): the HTML must contain a `<script` tag **and** the static text must be empty,
+  or under 200 characters together with an `id="root"`, `id="app"`, `id="__next"`, `id="__nuxt"` or `<noscript` marker, or under
+  60 characters. A JavaScript page that already ships some static text (a header, a cookie banner, a text-heavy shell or a page
+  that fills in its main content later) stays on the static result and is **not** rendered. The threshold is deliberately not
+  changed. **Callers should request `mode: "render"` for pages known to need JavaScript** instead of relying on `auto`.
 
 **Static result shape behind a flag (spec 2.2):** inside this repo, `safeFetchStatic` returns an `internal` field shaped like
 `{ url, status, headers, contentType, body, bytes }` (`InternalStaticResult` in `src/fetch/safe-fetch.ts`). It is an
@@ -69,9 +75,18 @@ Needs a token with `signals:read` (events) or `signals:ops` (status).
 
 - `GET /v1/funding-events` filters: `since`, `until`, `industry`, `state`, `min_amount`, `max_amount`, `exclude_funds`
   (default true), `include_vehicles` (default false), `has_domain`, `q`, `limit` (max 100), `cursor`.
-- `Accept: text/csv`: at most 1,000 rows; `X-Truncated: true` when more rows matched. Cells that start with `=`, `+`, `-`, `@`,
-  tab or carriage return are prefixed with `'`.
-- `GET /v1/funding-events/:accession_no`, `GET /v1/companies/:cik/events`, `GET /v1/collector/status`.
+- **A feed row is a round, not a filing** (spec 4.4: a funding event is a D). Each row is identified by the round root D
+  (`accession_no` equals `round_root_accession`, `form_type` is `D`, `filed_date` is the D's filing date) and carries the
+  chain's latest values (amounts, issuer fields), the root's domain fields, and `latest_revision_accession` (the newest D/A, or
+  null) and `revision_count` (number of D/As, 0 if none). A D/A never appears as its own row; rounds whose root D has not been
+  seen (orphan amendments) and rounds deleted from the SEC index are excluded. Counts count rounds.
+- `Accept: text/csv`: at most 1,000 rows (the default when `limit` is not given). A given `limit` is respected and capped at
+  1,000 (larger values are clamped to 1,000; zero or non-numeric is a 400). `X-Truncated: true` when more rows matched. CSV has
+  the same two extra columns. Cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
+- `GET /v1/funding-events/:accession_no` accepts the root D **or any of its D/A accessions** and returns that round as `event`
+  plus every filing of the chain (root and revisions, oldest first) as `round_filings`. An orphan round returns 404.
+- `GET /v1/companies/:cik/events` still lists filings (D and D/A each as a row). It was not part of the round change; see
+  `docs/decisions.md`. `GET /v1/collector/status`.
 - Related-person names and `raw_xml` are never returned.
 - A Form D is a notice of an exempt offering, not a confirmed raise; consumers must not present it as one.
 - `domain_confidence` values are `none`, `guess`, `verified`; the domain is a heuristic, not vendor data.

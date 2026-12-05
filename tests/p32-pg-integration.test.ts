@@ -364,8 +364,9 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
         `SELECT accession_no, orphan_amendment FROM "signals".funding_rounds_v WHERE round_root_accession = '0001000099-26-000090'`,
       );
       expect(roundRows.rows).toHaveLength(1);
+      // funding_rounds_v is keyed by the round root D (migration 013), not by the latest D/A
       expect(roundRows.rows[0]).toEqual({
-        accession_no: '0001000099-26-000091',
+        accession_no: '0001000099-26-000090',
         orphan_amendment: false,
       });
 

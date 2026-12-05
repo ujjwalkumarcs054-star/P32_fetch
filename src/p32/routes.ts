@@ -88,6 +88,19 @@ export interface PublicFundingEventRow {
   first_seen_at: string;
 }
 
+/**
+ * funding_rounds_v: one row per round, identified by the root D (accession_no === round_root_accession),
+ * with the chain's latest values and revision metadata. A D/A never appears as its own row.
+ */
+const ROUND_VIEW_COLUMNS = `${PUBLIC_VIEW_COLUMNS},
+  latest_revision_accession,
+  revision_count`;
+
+export interface PublicFundingRoundRow extends PublicFundingEventRow {
+  latest_revision_accession: string | null;
+  revision_count: number;
+}
+
 export interface P32RouteDeps {
   tokenStore: TokenStore;
   signalsRoPool: Pool | null;
@@ -123,7 +136,7 @@ export function escapeCsvCell(value: unknown): string {
   return text;
 }
 
-const CSV_COLUMNS: Array<{ header: string; get: (r: PublicFundingEventRow) => unknown }> = [
+const CSV_COLUMNS: Array<{ header: string; get: (r: PublicFundingRoundRow) => unknown }> = [
   { header: 'accession_no', get: (r) => r.accession_no },
   { header: 'form_type', get: (r) => r.form_type },
   { header: 'filed_date', get: (r) => r.filed_date },
@@ -147,12 +160,14 @@ const CSV_COLUMNS: Array<{ header: string; get: (r: PublicFundingEventRow) => un
   { header: 'investor_count', get: (r) => r.investor_count },
   { header: 'round_root_accession', get: (r) => r.round_root_accession },
   { header: 'previous_accession_no', get: (r) => r.previous_accession_no },
+  { header: 'latest_revision_accession', get: (r) => r.latest_revision_accession },
+  { header: 'revision_count', get: (r) => r.revision_count },
   { header: 'domain', get: (r) => r.domain },
   { header: 'domain_confidence', get: (r) => r.domain_confidence },
   { header: 'source_url', get: (r) => r.source_url },
 ];
 
-export function formatFundingEventsCsv(rows: PublicFundingEventRow[]): string {
+export function formatFundingEventsCsv(rows: PublicFundingRoundRow[]): string {
   const headerLine = CSV_COLUMNS.map((c) => escapeCsvCell(c.header)).join(',');
   const lines = rows.map((row) => CSV_COLUMNS.map((c) => escapeCsvCell(c.get(row))).join(','));
   return [headerLine, ...lines].join('\r\n');
@@ -305,19 +320,25 @@ export async function registerP32Routes(
         const acceptHeader = String(request.headers.accept ?? '').toLowerCase();
         const wantsCsv = acceptHeader.includes('text/csv');
 
-        let limit = MAX_FUNDING_EVENTS_LIMIT;
+        // JSON: default and maximum 100 (a larger limit is a 400). CSV: without limit the export returns up to
+        // MAX_CSV_ROWS; a given limit is respected and capped at MAX_CSV_ROWS (larger values are clamped, not rejected).
+        let limit = wantsCsv ? MAX_CSV_ROWS : MAX_FUNDING_EVENTS_LIMIT;
         if (qObj['limit'] !== undefined && qObj['limit'] !== '') {
           const parsedLimit = Number.parseInt(String(qObj['limit']), 10);
-          if (
-            !Number.isFinite(parsedLimit) ||
-            parsedLimit <= 0 ||
-            parsedLimit > MAX_FUNDING_EVENTS_LIMIT
-          ) {
+          if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
+            throw new QueryValidationError(
+              `limit must be an integer between 1 and ${wantsCsv ? MAX_CSV_ROWS : MAX_FUNDING_EVENTS_LIMIT}`,
+            );
+          }
+          if (wantsCsv) {
+            limit = Math.min(parsedLimit, MAX_CSV_ROWS);
+          } else if (parsedLimit > MAX_FUNDING_EVENTS_LIMIT) {
             throw new QueryValidationError(
               `limit must be an integer between 1 and ${MAX_FUNDING_EVENTS_LIMIT}`,
             );
+          } else {
+            limit = parsedLimit;
           }
-          limit = parsedLimit;
         }
 
         const cursor = wantsCsv ? null : decodeCursor(qObj['cursor']);
@@ -371,18 +392,18 @@ export async function registerP32Routes(
           conditions.push(`(filed_date, id) < ($${params.length - 1}::date, $${params.length}::bigint)`);
         }
 
-        const rowCap = wantsCsv ? MAX_CSV_ROWS : limit;
+        const rowCap = limit;
         params.push(rowCap + 1);
 
         const sql = `
-          SELECT ${PUBLIC_VIEW_COLUMNS}
+          SELECT ${ROUND_VIEW_COLUMNS}
           FROM "signals".funding_rounds_v
           WHERE ${conditions.join(' AND ')}
           ORDER BY filed_date DESC, id DESC
           LIMIT $${params.length}
         `;
 
-        const result = await deps.signalsRoPool.query<PublicFundingEventRow>(sql, params);
+        const result = await deps.signalsRoPool.query<PublicFundingRoundRow>(sql, params);
         const truncated = result.rows.length > rowCap;
         const rows = truncated ? result.rows.slice(0, rowCap) : result.rows;
 
@@ -426,16 +447,29 @@ export async function registerP32Routes(
           throw new QueryValidationError('Invalid accession_no format (expected ##########-##-######)');
         }
 
-        const eventRes = await deps.signalsRoPool.query<PublicFundingEventRow>(
-          `SELECT ${PUBLIC_VIEW_COLUMNS}
+        // Accept the root D or any of its D/As: resolve the filing to its round root, then return the round
+        // (root identity, chain's latest values, revision metadata) plus every filing of the chain.
+        const filingRes = await deps.signalsRoPool.query<{ round_root_accession: string }>(
+          `SELECT round_root_accession
            FROM "signals".funding_events_public_v
            WHERE accession_no = $1
-             AND NOT orphan_amendment
            LIMIT 1`,
           [accession_no],
         );
+        const rootAccession = filingRes.rows[0]?.round_root_accession;
 
-        if ((eventRes.rowCount ?? 0) === 0) {
+        const eventRes = rootAccession
+          ? await deps.signalsRoPool.query<PublicFundingRoundRow>(
+              `SELECT ${ROUND_VIEW_COLUMNS}
+               FROM "signals".funding_rounds_v
+               WHERE accession_no = $1
+                 AND NOT orphan_amendment
+               LIMIT 1`,
+              [rootAccession],
+            )
+          : null;
+
+        if (!eventRes || (eventRes.rowCount ?? 0) === 0) {
           return reply.code(404).send({
             error: 'not_found',
             message: 'Funding event not found',

@@ -5,7 +5,7 @@ import { MockAgent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AppConfig } from '../src/config.js';
 import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
-import { storeParsedFormD } from '../src/p32/dedupe.js';
+import { countNewNonFundEvents, storeParsedFormD } from '../src/p32/dedupe.js';
 import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
 import { parseFormDXml } from '../src/p32/parser.js';
 import { escapeCsvCell, escapeIlikePattern, MAX_CSV_ROWS } from '../src/p32/routes.js';
@@ -435,6 +435,35 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
     const csvLines = csvTrunc.body.trim().split('\r\n');
     expect(csvLines.length).toBe(MAX_CSV_ROWS + 1); // 1 header + 1000 rows
 
+    // CSV respects a given limit (capped at MAX_CSV_ROWS); without limit the export keeps returning up to MAX_CSV_ROWS
+    for (const [limitParam, expectedRows] of [
+      ['5', 5],
+      ['500', 500],
+      ['5000', MAX_CSV_ROWS], // larger than the cap: clamped, not rejected
+    ] as const) {
+      const csvLimited = await app.inject({
+        method: 'GET',
+        url: `/v1/funding-events?limit=${limitParam}`,
+        headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+      });
+      expect(csvLimited.statusCode).toBe(200);
+      expect(csvLimited.headers['x-truncated']).toBe('true');
+      expect(csvLimited.body.trim().split('\r\n').length).toBe(expectedRows + 1);
+    }
+    const csvBadLimit = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?limit=0',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    expect(csvBadLimit.statusCode).toBe(400);
+    // JSON keeps its own cap of 100 (the CSV cap does not raise it)
+    const jsonOverCap = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?limit=500',
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(jsonOverCap.statusCode).toBe(400);
+
     // Pagination check (limit <= 100, cursor paging with zero duplicates)
     const p1 = await app.inject({
       method: 'GET',
@@ -572,6 +601,13 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
         headers: { authorization: `Bearer ${readOnlyToken}` },
       });
       expect(eventRes.statusCode).toBe(200);
+      // a D/A accession resolves to its round: the root D is the event, the D/A is a revision
+      expect(eventRes.json().event).toMatchObject({
+        accession_no: '0007000001-26-000001',
+        form_type: 'D',
+        latest_revision_accession: '0007000001-26-000003',
+        revision_count: 1,
+      });
       expect(eventRes.json().round_filings.map((r: { form_type: string }) => r.form_type)).toEqual([
         'D',
         'D/A',
@@ -588,6 +624,145 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
     } finally {
       await mockAgent.close();
     }
+  });
+
+  it('shows a D with two D/As as ONE round keyed by the root D with the latest values; a D/A is never its own row; orphan rounds stay out; counts count rounds', async () => {
+    const store = async (opts: {
+      acc: string;
+      filedDate: string;
+      formType: 'D' | 'D/A';
+      cik: string;
+      companyName: string;
+      offeringAmount?: string;
+      previousAccessionNo?: string;
+    }) => {
+      const xml = makeFormDXml({
+        formType: opts.formType,
+        cik: opts.cik,
+        companyName: opts.companyName,
+        state: 'WA',
+        ...(opts.offeringAmount ? { offeringAmount: opts.offeringAmount } : {}),
+        ...(opts.previousAccessionNo ? { previousAccessionNo: opts.previousAccessionNo } : {}),
+      });
+      return storeParsedFormD(db.signalsPool, {
+        accessionNo: opts.acc,
+        filedDate: opts.filedDate,
+        rawXml: xml,
+        sourceUrl: `https://www.sec.gov/Archives/edgar/data/${opts.cik}/${opts.acc.replace(/-/g, '')}/primary_doc.xml`,
+        parsed: parseFormDXml(xml),
+      });
+    };
+    const getJson = async (url: string) =>
+      app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${readOnlyToken}` } });
+
+    const countBefore = await countNewNonFundEvents(db.signalsPool);
+
+    const rootAcc = '0005550001-26-000001';
+    const da1Acc = '0005550001-26-000002';
+    const da2Acc = '0005550001-26-000003';
+    await store({ acc: rootAcc, filedDate: '2026-10-20', formType: 'D', cik: '5550001', companyName: 'Roundco Labs Inc', offeringAmount: '3000000' });
+    await store({ acc: da1Acc, filedDate: '2026-10-25', formType: 'D/A', cik: '5550001', companyName: 'Roundco Labs Inc', offeringAmount: '4000000', previousAccessionNo: rootAcc });
+    await store({ acc: da2Acc, filedDate: '2026-11-02', formType: 'D/A', cik: '5550001', companyName: 'Roundco Labs Inc', offeringAmount: '5000000', previousAccessionNo: da1Acc });
+    // domain verification only ever writes the root D, so a D/A has no domain
+    await db.signalsPool.query(
+      `UPDATE "signals".funding_events
+       SET domain = 'roundco.example', domain_confidence = 'verified', domain_source = 'test'
+       WHERE accession_no = $1`,
+      [rootAcc],
+    );
+    // a plain D with no amendments
+    await store({ acc: '0005550003-26-000001', filedDate: '2026-10-21', formType: 'D', cik: '5550003', companyName: 'Soloco Systems Inc' });
+    // an orphan amendment: its root D was never seen
+    const orphanDa = '0005550002-26-000002';
+    const orphanRoot = '0005550002-26-000001';
+    await store({ acc: orphanDa, filedDate: '2026-10-22', formType: 'D/A', cik: '5550002', companyName: 'Orphanco Robotics Inc', previousAccessionNo: orphanRoot });
+
+    // Counts: two new rounds (Roundco, Soloco); the two D/As and the orphan chain add nothing
+    expect(await countNewNonFundEvents(db.signalsPool)).toBe(countBefore + 2);
+
+    // Feed: one row for Roundco, keyed by the root D, latest amounts, revision metadata, root's domain and date
+    const feed = await getJson('/v1/funding-events?q=Roundco');
+    expect(feed.statusCode).toBe(200);
+    const feedEvents = feed.json().events as Array<Record<string, unknown>>;
+    expect(feedEvents).toHaveLength(1);
+    expect(feedEvents[0]).toMatchObject({
+      accession_no: rootAcc,
+      round_root_accession: rootAcc,
+      form_type: 'D',
+      is_amendment: false,
+      previous_accession_no: null,
+      filed_date: '2026-10-20',
+      offering_amount: 5000000,
+      latest_revision_accession: da2Acc,
+      revision_count: 2,
+      domain: 'roundco.example',
+      domain_confidence: 'verified',
+    });
+    // no D/A accession appears as a row anywhere in the default feed
+    const fullFeed = await getJson('/v1/funding-events?limit=100');
+    const feedAccessions = (fullFeed.json().events as Array<{ accession_no: string; form_type: string }>).map(
+      (e) => e.accession_no,
+    );
+    expect(feedAccessions).not.toContain(da1Acc);
+    expect(feedAccessions).not.toContain(da2Acc);
+    expect(
+      (fullFeed.json().events as Array<{ form_type: string }>).every((e) => e.form_type === 'D'),
+    ).toBe(true);
+
+    // Amount filters apply to the chain's LATEST values, not the root D's original amount
+    expect(((await getJson('/v1/funding-events?q=Roundco&min_amount=4500000')).json().events as unknown[]).length).toBe(1);
+    expect(((await getJson('/v1/funding-events?q=Roundco&max_amount=3500000')).json().events as unknown[]).length).toBe(0);
+    expect(((await getJson('/v1/funding-events?q=Roundco&has_domain=true')).json().events as unknown[]).length).toBe(1);
+
+    // Round without amendments: revision_count 0 and no latest revision
+    const solo = await getJson('/v1/funding-events?q=Soloco');
+    expect(solo.json().events).toHaveLength(1);
+    expect(solo.json().events[0]).toMatchObject({
+      accession_no: '0005550003-26-000001',
+      latest_revision_accession: null,
+      revision_count: 0,
+    });
+
+    // Orphan-amendment round stays excluded by default (feed and detail, by D/A accession and by stub accession)
+    expect((await getJson('/v1/funding-events?q=Orphanco')).json().events).toHaveLength(0);
+    expect((await getJson(`/v1/funding-events/${orphanDa}`)).statusCode).toBe(404);
+    expect((await getJson(`/v1/funding-events/${orphanRoot}`)).statusCode).toBe(404);
+
+    // Detail by a D/A accession returns its round: root identity, latest values, root plus revisions
+    for (const accession of [da2Acc, da1Acc, rootAcc]) {
+      const detail = await getJson(`/v1/funding-events/${accession}`);
+      expect(detail.statusCode).toBe(200);
+      const body = detail.json();
+      expect(body.event).toMatchObject({
+        accession_no: rootAcc,
+        form_type: 'D',
+        offering_amount: 5000000,
+        latest_revision_accession: da2Acc,
+        revision_count: 2,
+      });
+      expect(body.round_filings.map((r: { accession_no: string }) => r.accession_no)).toEqual([
+        rootAcc,
+        da1Acc,
+        da2Acc,
+      ]);
+      expect(body.round_filings.map((r: { form_type: string }) => r.form_type)).toEqual(['D', 'D/A', 'D/A']);
+    }
+
+    // CSV: one row for the round, with the two extra columns
+    const csv = await app.inject({
+      method: 'GET',
+      url: '/v1/funding-events?q=Roundco',
+      headers: { authorization: `Bearer ${readOnlyToken}`, accept: 'text/csv' },
+    });
+    const csvLines = csv.body.trim().split('\r\n');
+    expect(csvLines).toHaveLength(2);
+    const header = csvLines[0]!.split(',');
+    const row = csvLines[1]!.split(',');
+    expect(row[header.indexOf('accession_no')]).toBe(rootAcc);
+    expect(row[header.indexOf('form_type')]).toBe('D');
+    expect(row[header.indexOf('offering_amount')]).toBe('5000000');
+    expect(row[header.indexOf('latest_revision_accession')]).toBe(da2Acc);
+    expect(row[header.indexOf('revision_count')]).toBe('2');
   });
 
   it('flags synthetic 3C.7 REIT filing as looks_like_vehicle, hides by default in JSON & CSV, shows with include_vehicles=true, and idempotently backfills via 007 SQL', async () => {

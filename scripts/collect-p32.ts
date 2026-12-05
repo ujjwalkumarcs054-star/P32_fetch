@@ -168,16 +168,18 @@ async function main(): Promise<void> {
         [day],
       );
 
+      // Funding events are rounds (one root D each). new_rounds counts root Ds first ingested on this index day;
+      // revision_filings counts the D/As ingested that day; filings_non_orphan is the raw filing total (D + D/A).
       const dbDaySummaryRes = await signalsPool.query<{
-        total_non_orphan: string;
-        d_count: string;
-        da_count: string;
+        filings_non_orphan: string;
+        new_rounds: string;
+        revision_filings: string;
         domain_verify_pool_day: string;
       }>(
         `SELECT
-           COUNT(*) FILTER (WHERE NOT orphan_amendment)::bigint::text AS total_non_orphan,
-           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D')::bigint::text AS d_count,
-           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D/A')::bigint::text AS da_count,
+           COUNT(*) FILTER (WHERE NOT orphan_amendment)::bigint::text AS filings_non_orphan,
+           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D')::bigint::text AS new_rounds,
+           COUNT(*) FILTER (WHERE NOT orphan_amendment AND form_type = 'D/A')::bigint::text AS revision_filings,
            COUNT(*) FILTER (
              WHERE form_type = 'D'
                AND NOT is_fund
