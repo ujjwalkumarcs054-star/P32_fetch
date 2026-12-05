@@ -621,6 +621,16 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
       expect(companyRes.statusCode).toBe(200);
       expect(companyRes.json().cik).toBe('0007000001');
       expect(companyRes.json().events).toHaveLength(2);
+      // filing history: D and D/A are separate rows, each carrying the round root so a consumer can group them
+      const companyEvents = companyRes.json().events as Array<{
+        accession_no: string;
+        form_type: string;
+        round_root_accession: string;
+      }>;
+      expect(companyEvents.map((e) => `${e.form_type}:${e.accession_no}:${e.round_root_accession}`).sort()).toEqual([
+        'D/A:0007000001-26-000003:0007000001-26-000001',
+        'D:0007000001-26-000001:0007000001-26-000001',
+      ]);
     } finally {
       await mockAgent.close();
     }

@@ -74,7 +74,7 @@ an owner decision.
 Needs a token with `signals:read` (events) or `signals:ops` (status).
 
 - `GET /v1/funding-events` filters: `since`, `until`, `industry`, `state`, `min_amount`, `max_amount`, `exclude_funds`
-  (default true), `include_vehicles` (default false), `has_domain`, `q`, `limit` (max 100), `cursor`.
+  (default true), `include_vehicles` (default false), `has_domain`, `q`, `limit` (max 100 for JSON, max 1000 for CSV), `cursor` (JSON only).
 - **A feed row is a round, not a filing** (spec 4.4: a funding event is a D). Each row is identified by the round root D
   (`accession_no` equals `round_root_accession`, `form_type` is `D`, `filed_date` is the D's filing date) and carries the
   chain's latest values (amounts, issuer fields), the root's domain fields, and `latest_revision_accession` (the newest D/A, or
@@ -85,7 +85,8 @@ Needs a token with `signals:read` (events) or `signals:ops` (status).
   the same two extra columns. Cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
 - `GET /v1/funding-events/:accession_no` accepts the root D **or any of its D/A accessions** and returns that round as `event`
   plus every filing of the chain (root and revisions, oldest first) as `round_filings`. An orphan round returns 404.
-- `GET /v1/companies/:cik/events` still lists filings (D and D/A each as a row). It was not part of the round change; see
+- `GET /v1/companies/:cik/events` is a **filing history**: a D and each of its D/As are separate rows. Every row carries
+  `round_root_accession`, so a consumer can group the rows into rounds (the root D has `accession_no` equal to it). See
   `docs/decisions.md`. `GET /v1/collector/status`.
 - Related-person names and `raw_xml` are never returned.
 - A Form D is a notice of an exempt offering, not a confirmed raise; consumers must not present it as one.

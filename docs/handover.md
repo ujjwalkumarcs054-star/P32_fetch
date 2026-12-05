@@ -34,7 +34,7 @@ All commands use the dev override: `docker compose -f docker-compose.yml -f dock
 | Task | Command |
 |---|---|
 | Build and start | `... up --build -d` |
-| Migrate (run before `app` on every upgrade; running it twice must change nothing) | `... --profile migrate run --rm migrate` |
+| Migrate (run before `app` on every upgrade; running it twice must change nothing) | first `... --profile migrate build migrate`, then `... --profile migrate run --rm migrate` (run it twice; the second run must say "No new migrations to apply") |
 | Health | `GET http://127.0.0.1:3000/healthz` |
 | Create a token | `npx tsx scripts/create-token.ts --caller <name> --modes static --scopes signals:read` |
 | Tests on the host | `npx vitest run` |
@@ -45,6 +45,8 @@ All commands use the dev override: `docker compose -f docker-compose.yml -f dock
 | Reset permanent failures | `scripts/reset-permanent-failures.ts --all` or `--accession <no>` |
 | Retention | `scripts/retention.ts` |
 | Offline soak (loopback only; dev-only tool, not in the runtime image) | `npx tsx --env-file=.env demo/soak-offline.ts --duration-min 120 --log <file.jsonl>` |
+
+Why the migrate build step: `migrate` is a separate image from `app` and `run` reuses whatever image already exists, so without the build a new `migrations/*.sql` file is not in it and the run prints "No new migrations to apply" while the migration is still pending (seen with migration 013).
 
 Rules that stay in force: no `docker compose down -v` or volume deletion without asking; the scheduler
 (`P32_SCHEDULER_ENABLED`) is controlled by the owner; no live SEC or company-website requests without explicit approval

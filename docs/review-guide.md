@@ -90,7 +90,7 @@ All stack commands use the dev override (production uses `docker-compose.yml` on
 | Full suite on the host | `npx vitest run` |
 | Full suite in the Playwright image | `docker build -q --target builder -t fetch-service-test .`, then the throwaway `docker run` in [decisions.md](decisions.md) ("Running the suite in the Playwright image") |
 | Build and start the stack | `docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d` |
-| Apply migrations (run before `app`; running it twice must change nothing) | `docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile migrate run --rm migrate` |
+| Apply migrations (run before `app`; running it twice must change nothing). Build the image first: `migrate` is a separate image and `run` reuses the old one, so a new migration file is silently skipped ("No new migrations to apply") without the build | `docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile migrate build migrate`, then `docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile migrate run --rm migrate` (twice) |
 | Health | `curl http://127.0.0.1:3000/healthz` (expects `{"ok":true,"db":"ok"}`) |
 | Stack status | `docker compose -f docker-compose.yml -f docker-compose.dev.yml ps` |
 
