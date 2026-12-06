@@ -15,7 +15,7 @@ Contents: 1 Summary, 2 Build history, 3 Architecture, 4 FETCH, 5 P32, 6 Security
 ## 1. Summary
 
 - **What it is:** two internal services in one repo. FETCH is a polite fetch service (static and Playwright render) with a three-layer SSRF guard. P32 is an SEC Form D collector with a query API, heuristic domain verification and an optional scheduler.
-- **Built:** phases 1 to 11 plus follow-ups, 33 commits on this branch's history, 13 migrations, 16 test files.
+- **Built:** phases 1 to 11 plus follow-ups, 33 commits before this report, 13 migrations, 16 test files.
 - **Tests:** `npx vitest run` on the host: 16 files, 278 tests, all passed (run for this report).
 - **Live check:** 12 capped calls to a local run of the service worked as designed. Screenshots, robots block, SSRF blocks, snapshot and diff, and the scoped API all behaved as expected (section 7).
 - **Not ready to deploy:** several targets need live data or the deploy host (section 9). Senior review of the `64:ff9b::/96` rule and three other items is still open (section 12).
@@ -84,12 +84,14 @@ flowchart LR
   sched -->|"3 req/s, shared gate"| sec
   mig -->|"owner role"| pg
   verify -->|"POST /v1/fetch, static, caller p32"| routes
+  verify -->|"submissions lookup, capped"| sec
 ```
 
 The app serves both FETCH and the P32 query API from one process. Static fetches go through `safe-fetch`. Rendered fetches go
 through Chromium, which can only reach the network through the local filtering proxy. The running app reads the `signals`
 schema only through `signals_ro` and read-only views. The collector and scheduler are separate processes with their own role
-(`signals_app`) and are the only code that talks to SEC. Layer 3 sits outside this repo.
+(`signals_app`). Only the P32 collector, scheduler and CLIs talk to SEC: the collector and scheduler fetch indexes and filings,
+and `domain-verify` looks up the SEC submissions website field. The app server never does. Layer 3 sits outside this repo.
 
 Images: app on `mcr.microsoft.com/playwright:v1.65.2-noble` (bundled Node v26.14.0), Postgres pinned by digest to
 `postgres:16-alpine` (PostgreSQL 16.16). Compose services: `postgres`, `app`, `migrate` (profile `migrate`),
@@ -376,8 +378,9 @@ Queried from the dev database for this report (`pg_roles`, `information_schema.r
 | `signals_app` | collector, scheduler, CLIs | no, no, no | `signals` usage. No `fetch` usage. No create anywhere | `SELECT, INSERT, UPDATE, DELETE` on 4 `signals` tables and on the 4 views; `SELECT, UPDATE` only on `sec_rate_limit_state` |
 | `signals_ro` | running app (query API) | no, no, no. `statement_timeout` is `5s` | `signals` usage. No `fetch` usage | `SELECT` only, on the 4 views: `funding_rounds_v`, `funding_events_public_v`, `collector_status_v`, `collector_permanent_failures_v`. Nothing on the base tables |
 
-Observation: the grant query lists write privileges for `signals_app` on the views. The views are not used for writes by the code.
-I did not test whether a write through a view would work. The senior reviewer may want to tighten this.
+Observation: the grant query lists write privileges for `signals_app` on the views. A search of `src/`, `scripts/` and `migrations/` found
+no `INSERT`, `UPDATE` or `DELETE` that targets a `*_v` view. I did not test whether a write through a view would work.
+The senior reviewer may want to tighten this.
 
 ### 6.5 Soak results
 
@@ -408,6 +411,7 @@ on the same machine. Outbound traffic used that machine's network connection and
 - Approved for this report only: at most 12 `POST /v1/fetch` calls, no sec.gov requests. Exactly 12 were sent. None was retried.
 - The requested list adds up to 13 fetch calls, because each snapshot is a fetch call. To stay within 12, **the first example.com static call also carried the snapshot key and so was snapshot 1.** One more call made snapshot 2.
 - Two temporary tokens were created: caller `report-demo` (modes static, render, auto) and `report-demo-signals` (scopes `signals:read`, `signals:ops`). They were created with the compiled `create-token.js` inside the `app` container, because the database host name `postgres` does not resolve from the host. It is the same script as `scripts/create-token.ts`.
+- Besides the 12 fetch calls, the service itself fetches robots.txt for each target host (4 hosts here; cached copies may have been used), and Chromium loaded page sub-resources during the 3 renders. The cap counts `POST /v1/fetch` calls, so these do not break it.
 - Calls to the same domain were spaced at least 3 s apart by the client. The service adds its own 2 s politeness wait on top.
 - The redirect call used `timeout_ms: 20000` (not the default 10000), because each redirect hop waits for the per-domain limit. That is a deviation from the plain request.
 - Server time comes from `fetch.fetch_logs.total_ms` for the demo caller. For successes it equals `timing_ms.total` in the response and measures time inside the fetcher. For errors it is time from request start in the route and includes the robots.txt check and any politeness wait. Error bodies carry no timing.
@@ -436,7 +440,7 @@ Observations:
 - **Static vs render:** the quotes page returned 74 characters of text in static mode and 1,485 in render mode. The quotes are added by JavaScript, so static misses them. That is the reason to use `render` for such pages.
 - **example.com differs by mode:** static returned 334 bytes and render returned 2,373 bytes with text in several languages. The two calls got different versions of the page. I did not investigate why.
 - **Redirect:** `redirect/3` followed 3 redirects to `https://httpbin.org/get` and returned 200. The 11,144 ms includes a politeness wait before each hop.
-- **Timeout:** the 3,000 ms timeout call took 3,928 ms in total. The extra time is the robots.txt check and politeness wait before the timer starts.
+- **Timeout:** the 3,000 ms timeout call took 3,928 ms in total. The error text says the fetch timed out after 3,000 ms, so no politeness wait was deducted from its budget. The extra 0.9 s or so was spent outside the 3,000 ms fetch timer. It was not broken down.
 - **SSRF:** both private targets were refused in 4 ms.
 - Server times can include politeness waits (at least 2 s between calls to one domain). Do not read them as fetch speed.
 
