@@ -17,6 +17,7 @@ import {
 } from '../src/fetch/robots.js';
 import { safeFetchStatic, type SafeFetchTestHooks } from '../src/fetch/safe-fetch.js';
 import type { DnsLookupFn } from '../src/fetch/ssrf.js';
+import { fetchLimits } from './helpers/fetch-limits.js';
 
 describe('robots.txt, hard denylist, and rate limiting', { timeout: 60_000 }, () => {
   let fixtureServer: http.Server;
@@ -222,6 +223,7 @@ describe('robots.txt, hard denylist, and rate limiting', { timeout: 60_000 }, ()
       safeFetchStatic(
         {
           url: 'http://public.example/redirect-to-disallowed',
+          ...fetchLimits(),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
           robotsChecker: checker,
         },
@@ -234,6 +236,7 @@ describe('robots.txt, hard denylist, and rate limiting', { timeout: 60_000 }, ()
       safeFetchStatic(
         {
           url: 'http://public.example/redirect-to-denylist',
+          ...fetchLimits(),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
           robotsChecker: checker,
         },

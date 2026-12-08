@@ -3,11 +3,29 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type { Pool } from 'pg';
+import { CONFIG_DEFAULTS } from '../config.js';
 import { FetchServiceError } from './extract.js';
 
-export const MAX_SNAPSHOT_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB uncompressed
-export const MAX_RAW_HTML_BYTES = 5 * 1024 * 1024; // 5 MB uncompressed
-export const MAX_SCREENSHOT_HEIGHT_PX = 8000;
+/** Caps and retention for stored snapshots; production passes these from config. */
+export interface SnapshotStoreOptions {
+  /** Uncompressed snapshot text cap in bytes (SNAPSHOT_MAX_TEXT_BYTES). */
+  maxTextBytes?: number;
+  /** Uncompressed raw HTML cap in bytes (SNAPSHOT_MAX_RAW_HTML_BYTES). */
+  maxRawHtmlBytes?: number;
+  /** Days raw HTML is kept (RETENTION_RAW_HTML_DAYS); stamped at store time. */
+  rawHtmlRetentionDays?: number;
+  /** Most snapshots one list call may return; tied to RETENTION_SNAPSHOTS_PER_KEY (the number kept per key). */
+  maxListedSnapshots?: number;
+}
+
+function resolveSnapshotStoreOptions(options: SnapshotStoreOptions | undefined): Required<SnapshotStoreOptions> {
+  return {
+    maxTextBytes: options?.maxTextBytes ?? CONFIG_DEFAULTS.snapshotMaxTextBytes,
+    maxRawHtmlBytes: options?.maxRawHtmlBytes ?? CONFIG_DEFAULTS.snapshotMaxRawHtmlBytes,
+    rawHtmlRetentionDays: options?.rawHtmlRetentionDays ?? CONFIG_DEFAULTS.retentionRawHtmlDays,
+    maxListedSnapshots: options?.maxListedSnapshots ?? CONFIG_DEFAULTS.retentionSnapshotsPerKey,
+  };
+}
 
 export const SHOT_ID_RE = /^shot_[0-9a-f]{24}$/;
 export const SNAP_ID_RE = /^snap_[0-9a-f]{24}$/;
@@ -159,7 +177,8 @@ async function readScreenshotFile(shotsDir: string, shotId: string): Promise<Buf
   }
 }
 
-export function createPgSnapshotStore(pool: Pool): SnapshotStore {
+export function createPgSnapshotStore(pool: Pool, storeOptions?: SnapshotStoreOptions): SnapshotStore {
+  const caps = resolveSnapshotStoreOptions(storeOptions);
   return {
     async saveScreenshot(params) {
       const id = `shot_${crypto.randomBytes(12).toString('hex')}`;
@@ -181,15 +200,15 @@ export function createPgSnapshotStore(pool: Pool): SnapshotStore {
 
     async saveSnapshot(params) {
       const id = `snap_${crypto.randomBytes(12).toString('hex')}`;
-      const cappedText = truncateUtf8(params.text, MAX_SNAPSHOT_TEXT_BYTES).value;
+      const cappedText = truncateUtf8(params.text, caps.maxTextBytes).value;
       const textGzip = zlib.gzipSync(Buffer.from(cappedText, 'utf8'));
 
       let rawHtmlGzip: Buffer | null = null;
       let rawHtmlExpiresAt: Date | null = null;
       if (params.rawHtml !== null) {
-        const cappedHtml = truncateUtf8(params.rawHtml, MAX_RAW_HTML_BYTES).value;
+        const cappedHtml = truncateUtf8(params.rawHtml, caps.maxRawHtmlBytes).value;
         rawHtmlGzip = zlib.gzipSync(Buffer.from(cappedHtml, 'utf8'));
-        rawHtmlExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+        rawHtmlExpiresAt = new Date(Date.now() + caps.rawHtmlRetentionDays * 24 * 60 * 60 * 1000);
       }
 
       await pool.query(
@@ -251,7 +270,7 @@ export function createPgSnapshotStore(pool: Pool): SnapshotStore {
     },
 
     async listSnapshotsByKey(snapshotKey, callerName, limit) {
-      const safeLimit = Math.max(1, Math.min(30, limit));
+      const safeLimit = Math.max(1, Math.min(caps.maxListedSnapshots, limit));
       const res = await pool.query<Omit<SnapshotRow, 'text_gzip' | 'headers_json'>>(
         `SELECT id, fetch_id, snapshot_key, caller_name, url, final_url, status, title,
                 content_hash, text_hash,
@@ -300,7 +319,8 @@ export function createPgSnapshotStore(pool: Pool): SnapshotStore {
  * In-memory SnapshotStore for offline unit tests and demos running with pool: null.
  * Still enforces size caps, caller isolation, ID validation, and real disk WebP files.
  */
-export function createMemorySnapshotStore(): SnapshotStore {
+export function createMemorySnapshotStore(storeOptions?: SnapshotStoreOptions): SnapshotStore {
+  const caps = resolveSnapshotStoreOptions(storeOptions);
   const snapshots: SnapshotRecord[] = [];
   const screenshots = new Map<string, { callerName: string }>();
 
@@ -321,10 +341,10 @@ export function createMemorySnapshotStore(): SnapshotStore {
 
     async saveSnapshot(params) {
       const id = `snap_${crypto.randomBytes(12).toString('hex')}`;
-      const cappedText = truncateUtf8(params.text, MAX_SNAPSHOT_TEXT_BYTES).value;
+      const cappedText = truncateUtf8(params.text, caps.maxTextBytes).value;
       const hasRawHtml = params.rawHtml !== null;
       if (params.rawHtml !== null) {
-        truncateUtf8(params.rawHtml, MAX_RAW_HTML_BYTES);
+        truncateUtf8(params.rawHtml, caps.maxRawHtmlBytes);
       }
       snapshots.push({
         id,
@@ -364,7 +384,7 @@ export function createMemorySnapshotStore(): SnapshotStore {
     },
 
     async listSnapshotsByKey(snapshotKey, callerName, limit) {
-      const safeLimit = Math.max(1, Math.min(30, limit));
+      const safeLimit = Math.max(1, Math.min(caps.maxListedSnapshots, limit));
       const matched = snapshots
         .filter((s) => s.snapshot_key === snapshotKey && s.caller_name === callerName)
         .reverse()

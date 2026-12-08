@@ -21,6 +21,8 @@ export interface FilteringProxyTestHooks {
 
 export interface FilteringProxyOptions extends FilteringProxyTestHooks {
   robotsChecker?: RobotsChecker;
+  /** Idle timeout (ms) for proxied upstream HTTP requests and CONNECT tunnels; passed in from config. */
+  idleTimeoutMs: number;
 }
 
 export interface FilteringProxy {
@@ -103,7 +105,7 @@ function sanitizeOutgoingHeaders(
  * and pins upstream sockets directly to the vetted IP so Chromium never resolves DNS.
  */
 export async function startFilteringProxy(
-  testHooks?: FilteringProxyOptions,
+  testHooks: FilteringProxyOptions,
 ): Promise<FilteringProxy> {
   const dnsLookup = testHooks?.dnsLookup ?? systemDnsLookup;
   const activeSockets = new Set<net.Socket>();
@@ -209,7 +211,7 @@ export async function startFilteringProxy(
         },
       );
 
-      upstreamReq.setTimeout(25_000, () => {
+      upstreamReq.setTimeout(testHooks.idleTimeoutMs, () => {
         upstreamReq.destroy(new Error('Upstream HTTP request timed out'));
       });
 
@@ -292,7 +294,7 @@ export async function startFilteringProxy(
       activeSockets.add(upstreamSocket);
       upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
 
-      upstreamSocket.setTimeout(25_000, () => {
+      upstreamSocket.setTimeout(testHooks.idleTimeoutMs, () => {
         upstreamSocket.destroy();
         clientSocket.destroy();
       });

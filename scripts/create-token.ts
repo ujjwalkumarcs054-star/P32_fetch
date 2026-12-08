@@ -22,13 +22,15 @@ function parsePositiveInt(value: string, flag: string): number {
 }
 
 async function main(): Promise<void> {
+  // Flag defaults come from config (TOKEN_DEFAULT_RPM, TOKEN_DEFAULT_RENDER_BUDGET, TOKEN_DEFAULT_MAX_BYTES).
+  const config = loadConfig();
   const { values } = parseArgs({
     options: {
       caller: { type: 'string' },
-      rpm: { type: 'string', default: '60' },
-      'render-budget': { type: 'string', default: '100' },
+      rpm: { type: 'string', default: String(config.tokenDefaultRpm) },
+      'render-budget': { type: 'string', default: String(config.tokenDefaultRenderBudget) },
       modes: { type: 'string', default: 'static' },
-      'max-bytes': { type: 'string', default: '5242880' },
+      'max-bytes': { type: 'string', default: String(config.tokenDefaultMaxBytes) },
       scopes: { type: 'string', default: '' },
       rotate: { type: 'boolean', default: false },
     },
@@ -59,8 +61,11 @@ async function main(): Promise<void> {
     throw new Error('--scopes must be a comma-separated subset of signals:read,signals:ops');
   }
 
-  const config = loadConfig();
-  const pool = createPool(config.databaseUrl);
+  const pool = createPool(config.databaseUrl, {
+    max: config.dbPoolMax,
+    idleTimeoutMillis: config.dbIdleTimeoutMs,
+    connectionTimeoutMillis: config.dbConnectTimeoutMs,
+  });
 
   const rawToken = generateRawToken();
   const tokenHash = hashToken(rawToken);

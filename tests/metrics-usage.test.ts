@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildChildProcessEnv, type AppConfig } from '../src/config.js';
+import { buildChildProcessEnv, withDefaults, type AppConfig } from '../src/config.js';
 import { createPgUsageLimiter } from '../src/fetch/rate-limit.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
@@ -48,7 +48,7 @@ describe('Phase 4: /metrics and /v1/usage', { timeout: 60_000 }, () => {
   };
 
   function makeConfig(metricsToken: string | null): AppConfig {
-    return {
+    return withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -69,7 +69,7 @@ describe('Phase 4: /metrics and /v1/usage', { timeout: 60_000 }, () => {
       domainMinIntervalMs: 1,
       robotsCacheTtlMs: 86_400_000,
       metricsToken,
-    };
+    });
   }
 
   beforeAll(async () => {

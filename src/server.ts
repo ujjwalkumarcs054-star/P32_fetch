@@ -12,7 +12,7 @@ import {
 } from './fetch/rate-limit.js';
 import { RobotsChecker } from './fetch/robots.js';
 import { registerFetchRoutes } from './fetch/routes.js';
-import { registerP32Routes } from './p32/routes.js';
+import { p32ApiLimitsFromConfig, registerP32Routes } from './p32/routes.js';
 import { safeFetchStatic, type SafeFetchTestHooks } from './fetch/safe-fetch.js';
 import {
   createMemorySnapshotStore,
@@ -24,7 +24,7 @@ import {
   verifyStaticBearerToken,
   type TokenStore,
 } from './shared/auth.js';
-import { createPool, healthCheckDb, verifyLatestMigration } from './shared/db.js';
+import { createPool, healthCheckDb, poolLimitsFromConfig, verifyLatestMigration } from './shared/db.js';
 import {
   ALLOWED_COLLECTOR_RUN_TYPES,
   ALLOWED_COLLECTOR_STATUSES,
@@ -118,6 +118,7 @@ async function readCollectorMetricsSnapshot(
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
   const app = Fastify({
+    bodyLimit: options.config.httpBodyLimitBytes,
     logger: {
       level: options.config.logLevel,
       // Never log caller bearer tokens, cookies, or proxy credentials
@@ -142,6 +143,10 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     new RobotsChecker({
       userAgent: options.config.userAgent,
       positiveTtlMs: options.config.robotsCacheTtlMs,
+      negativeTtlMs: options.config.robotsNegativeCacheTtlMs,
+      fetchTimeoutMs: options.config.robotsFetchTimeoutMs,
+      crawlDelayCapMs: options.config.crawlDelayCapMs,
+      maxRedirects: options.config.fetchMaxRedirects,
       ...(options.testHooks ? { testHooks: options.testHooks } : {}),
     });
 
@@ -149,16 +154,25 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     options.rateLimiter ??
     new DomainRateLimiter({
       minIntervalMs: options.config.domainMinIntervalMs,
-      maxSleepMs: 2_000,
+      maxSleepMs: options.config.domainMaxSleepMs,
+      retryAfterCapMs: options.config.retryAfterCapMs,
     });
 
   const usageLimiter =
     options.usageLimiter ??
     (options.pool ? createPgUsageLimiter(options.pool) : createMemoryUsageLimiter());
 
+  const snapshotStoreOptions = {
+    maxTextBytes: options.config.snapshotMaxTextBytes,
+    maxRawHtmlBytes: options.config.snapshotMaxRawHtmlBytes,
+    rawHtmlRetentionDays: options.config.retentionRawHtmlDays,
+    maxListedSnapshots: options.config.retentionSnapshotsPerKey,
+  };
   const snapshotStore =
     options.snapshotStore ??
-    (options.pool ? createPgSnapshotStore(options.pool) : createMemorySnapshotStore());
+    (options.pool
+      ? createPgSnapshotStore(options.pool, snapshotStoreOptions)
+      : createMemorySnapshotStore(snapshotStoreOptions));
 
   const metrics = options.metrics ?? new MetricsRegistry();
 
@@ -172,6 +186,14 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
       maxRenderTimeoutMs: options.config.maxTimeoutMs,
       recyclePages: options.config.browserRecyclePages,
       recycleMs: options.config.browserRecycleMinutes * 60 * 1000,
+      defaultMaxBytes: options.config.defaultMaxBytes,
+      maxTextBytes: options.config.maxTextBytes,
+      busyRetryAfterSeconds: options.config.browserBusyRetryAfterSeconds,
+      viewportWidth: options.config.browserViewportWidth,
+      viewportHeight: options.config.browserViewportHeight,
+      screenshotMaxHeightPx: options.config.screenshotMaxHeightPx,
+      screenshotWebpQuality: options.config.screenshotWebpQuality,
+      proxyIdleTimeoutMs: options.config.proxyIdleTimeoutMs,
       robotsChecker,
       ...(options.browserTestHooks ? { testHooks: options.browserTestHooks } : {}),
     });
@@ -221,6 +243,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     tokenStore,
     signalsRoPool: options.signalsRoPool ?? null,
     usageLimiter,
+    limits: p32ApiLimitsFromConfig(options.config),
   });
 
   return app;
@@ -231,9 +254,10 @@ async function start(): Promise<void> {
   if (!config.metricsToken) {
     throw new Error('METRICS_TOKEN environment variable is required');
   }
-  const pool = createPool(config.databaseUrl);
+  const poolOptions = poolLimitsFromConfig(config);
+  const pool = createPool(config.databaseUrl, poolOptions);
   const signalsRoPool = config.signalsRoDatabaseUrl
-    ? createPool(config.signalsRoDatabaseUrl)
+    ? createPool(config.signalsRoDatabaseUrl, poolOptions)
     : null;
 
   try {

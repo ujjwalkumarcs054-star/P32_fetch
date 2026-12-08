@@ -4,7 +4,7 @@ import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Agent } from 'undici';
-import type { AppConfig } from '../src/config.js';
+import { withDefaults, type AppConfig } from '../src/config.js';
 import { DomainRateLimiter } from '../src/fetch/rate-limit.js';
 import { RobotsChecker } from '../src/fetch/robots.js';
 import { buildServer } from '../src/server.js';
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
     },
   };
 
-  const config: AppConfig = {
+  const config: AppConfig = withDefaults({
     port: 0,
     host: '127.0.0.1',
     logLevel: 'silent',
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
     domainMinIntervalMs: 50, // Fast local demo interval (real default is 2000ms)
     robotsCacheTtlMs: 86_400_000,
     metricsToken: null,
-  };
+  });
 
   const dnsLookup = async (hostname: string) => {
     if (hostname === 'fixture.example') {

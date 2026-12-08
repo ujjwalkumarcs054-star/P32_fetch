@@ -35,6 +35,7 @@ async function main(): Promise<void> {
       fetchDbUser: migConfig.fetchDbUser,
       signalsDbUser: migConfig.signalsDbUser,
       signalsRoDbUser: migConfig.signalsRoDbUser,
+      signalsRoStatementTimeoutMs: migConfig.signalsRoStatementTimeoutMs,
     });
 
     if (applied.length === 0) {

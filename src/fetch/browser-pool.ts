@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { CONFIG_DEFAULTS } from '../config.js';
 import {
   extractContent,
   FetchServiceError,
@@ -18,7 +19,6 @@ import {
 import type { DomainRateLimiter } from './rate-limit.js';
 import type { RobotsChecker } from './robots.js';
 import { SsrfError, systemDnsLookup, vetUrl, type DnsLookupFn } from './ssrf.js';
-import { MAX_SCREENSHOT_HEIGHT_PX } from './storage.js';
 
 export type WaitUntilOption = 'domcontentloaded' | 'load' | 'networkidle';
 export type ScreenshotOption = 'none' | 'viewport' | 'full';
@@ -70,6 +70,7 @@ export interface BrowserPoolTestHooks extends FilteringProxyTestHooks {
   ignoreHttpsErrorsForTest?: boolean;
 }
 
+/** Every limit defaults to the value in src/config.ts; production passes the loaded config explicitly. */
 export interface BrowserPoolOptions {
   maxConcurrent?: number;
   maxQueue?: number;
@@ -77,6 +78,18 @@ export interface BrowserPoolOptions {
   maxRenderTimeoutMs?: number;
   recyclePages?: number;
   recycleMs?: number;
+  /** Fallback wire-byte cap when a render request carries no maxBytes (FETCH_DEFAULT_MAX_BYTES). */
+  defaultMaxBytes?: number;
+  /** Extracted-text cap in bytes (FETCH_MAX_TEXT_BYTES). */
+  maxTextBytes?: number;
+  /** Retry-After seconds returned when the pool is busy (BROWSER_BUSY_RETRY_AFTER_SECONDS). */
+  busyRetryAfterSeconds?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  screenshotMaxHeightPx?: number;
+  screenshotWebpQuality?: number;
+  /** Idle timeout for the local filtering proxy (PROXY_IDLE_TIMEOUT_MS). */
+  proxyIdleTimeoutMs?: number;
   robotsChecker?: RobotsChecker;
   testHooks?: BrowserPoolTestHooks;
 }
@@ -88,15 +101,6 @@ export interface BrowserPoolStats {
   recycleCount: number;
   proxyPort: number;
 }
-
-const DEFAULT_MAX_CONCURRENT = 2;
-const DEFAULT_MAX_QUEUE = 10;
-const DEFAULT_RENDER_TIMEOUT_MS = 20_000;
-const DEFAULT_MAX_RENDER_TIMEOUT_MS = 30_000;
-const DEFAULT_RECYCLE_PAGES = 200;
-const DEFAULT_RECYCLE_MS = 30 * 60 * 1000;
-const VIEWPORT_WIDTH = 1280;
-const VIEWPORT_HEIGHT = 800;
 
 function mapProxyBlockToError(
   code: string | undefined,
@@ -119,6 +123,14 @@ export class BrowserPool {
   private readonly maxRenderTimeoutMs: number;
   private readonly recyclePages: number;
   private readonly recycleMs: number;
+  private readonly defaultMaxBytes: number;
+  private readonly maxTextBytes: number;
+  private readonly busyRetryAfterSeconds: number;
+  private readonly viewportWidth: number;
+  private readonly viewportHeight: number;
+  private readonly screenshotMaxHeightPx: number;
+  private readonly screenshotWebpQuality: number;
+  private readonly proxyIdleTimeoutMs: number;
   private readonly robotsChecker: RobotsChecker | undefined;
   private readonly testHooks: BrowserPoolTestHooks | undefined;
   private readonly dnsLookup: DnsLookupFn;
@@ -137,12 +149,21 @@ export class BrowserPool {
   private readonly recentBlockedEvents: BlockedProxyEvent[] = [];
 
   constructor(options: BrowserPoolOptions = {}) {
-    this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
-    this.maxQueue = options.maxQueue ?? DEFAULT_MAX_QUEUE;
-    this.defaultRenderTimeoutMs = options.defaultRenderTimeoutMs ?? DEFAULT_RENDER_TIMEOUT_MS;
-    this.maxRenderTimeoutMs = options.maxRenderTimeoutMs ?? DEFAULT_MAX_RENDER_TIMEOUT_MS;
-    this.recyclePages = options.recyclePages ?? DEFAULT_RECYCLE_PAGES;
-    this.recycleMs = options.recycleMs ?? DEFAULT_RECYCLE_MS;
+    const D = CONFIG_DEFAULTS;
+    this.maxConcurrent = options.maxConcurrent ?? D.browserMaxConcurrent;
+    this.maxQueue = options.maxQueue ?? D.browserMaxQueue;
+    this.defaultRenderTimeoutMs = options.defaultRenderTimeoutMs ?? D.renderDefaultTimeoutMs;
+    this.maxRenderTimeoutMs = options.maxRenderTimeoutMs ?? D.maxTimeoutMs;
+    this.recyclePages = options.recyclePages ?? D.browserRecyclePages;
+    this.recycleMs = options.recycleMs ?? D.browserRecycleMinutes * 60 * 1000;
+    this.defaultMaxBytes = options.defaultMaxBytes ?? D.defaultMaxBytes;
+    this.maxTextBytes = options.maxTextBytes ?? D.maxTextBytes;
+    this.busyRetryAfterSeconds = options.busyRetryAfterSeconds ?? D.browserBusyRetryAfterSeconds;
+    this.viewportWidth = options.viewportWidth ?? D.browserViewportWidth;
+    this.viewportHeight = options.viewportHeight ?? D.browserViewportHeight;
+    this.screenshotMaxHeightPx = options.screenshotMaxHeightPx ?? D.screenshotMaxHeightPx;
+    this.screenshotWebpQuality = options.screenshotWebpQuality ?? D.screenshotWebpQuality;
+    this.proxyIdleTimeoutMs = options.proxyIdleTimeoutMs ?? D.proxyIdleTimeoutMs;
     this.robotsChecker = options.robotsChecker;
     this.testHooks = options.testHooks;
     this.dnsLookup = options.testHooks?.dnsLookup ?? systemDnsLookup;
@@ -182,6 +203,7 @@ export class BrowserPool {
     }
     if (!this.proxy) {
       const hooks: FilteringProxyOptions = {
+        idleTimeoutMs: this.proxyIdleTimeoutMs,
         ...(this.robotsChecker ? { robotsChecker: this.robotsChecker } : {}),
         ...(this.testHooks?.dnsLookup ? { dnsLookup: this.testHooks.dnsLookup } : {}),
         ...(this.testHooks?.connectOverride
@@ -265,7 +287,7 @@ export class BrowserPool {
         'pool_busy',
         `Browser pool busy (${this.activeCount} active, ${this.waitQueue.length} queued)`,
         429,
-        5,
+        this.busyRetryAfterSeconds,
       );
     }
     await new Promise<void>((resolve) => {
@@ -296,8 +318,8 @@ export class BrowserPool {
   ): Promise<{ buffer: Buffer; width: number; height: number }> {
     const cdp = await context.newCDPSession(page);
     try {
-      let width = VIEWPORT_WIDTH;
-      let height = VIEWPORT_HEIGHT;
+      const width = this.viewportWidth;
+      let height = this.viewportHeight;
       if (mode === 'full') {
         const dims = await page.evaluate(() => ({
           scrollHeight: Math.max(
@@ -305,11 +327,14 @@ export class BrowserPool {
             document.body?.scrollHeight ?? 0,
           ),
         }));
-        height = Math.min(Math.max(dims.scrollHeight, VIEWPORT_HEIGHT), MAX_SCREENSHOT_HEIGHT_PX);
+        height = Math.min(
+          Math.max(dims.scrollHeight, this.viewportHeight),
+          this.screenshotMaxHeightPx,
+        );
       }
       const { data } = await cdp.send('Page.captureScreenshot', {
         format: 'webp',
-        quality: 85,
+        quality: this.screenshotWebpQuality,
         captureBeyondViewport: mode === 'full',
         clip: {
           x: 0,
@@ -356,14 +381,14 @@ export class BrowserPool {
         request.timeoutMs ?? this.defaultRenderTimeoutMs,
         this.maxRenderTimeoutMs,
       );
-      const maxWireBytes = request.maxBytes ?? 5 * 1024 * 1024;
+      const maxWireBytes = request.maxBytes ?? this.defaultMaxBytes;
 
       context = await browser.newContext({
         userAgent: request.userAgent,
         acceptDownloads: false,
         permissions: [],
         ignoreHTTPSErrors: Boolean(this.testHooks?.ignoreHttpsErrorsForTest),
-        viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+        viewport: { width: this.viewportWidth, height: this.viewportHeight },
       });
 
       let robotsDisallowedErr: FetchServiceError | null = null;
@@ -591,7 +616,7 @@ export class BrowserPool {
       const includeSet = new Set<IncludeField>(request.include ?? ['text']);
       includeSet.add('text');
 
-      const extracted = extractContent(html, 'text/html', includeSet);
+      const extracted = extractContent(html, 'text/html', includeSet, this.maxTextBytes);
       const { cleanText } = filterNoise(extracted.text);
 
       let screenshotBuffer: { buffer: Buffer; width: number; height: number } | undefined;

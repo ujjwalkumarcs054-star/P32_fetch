@@ -4,11 +4,11 @@ import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { buildChildProcessEnv, loadConfig } from '../src/config.js';
+import { buildChildProcessEnv, CONFIG_DEFAULTS, loadConfig } from '../src/config.js';
 import { diffTexts } from '../src/fetch/diff.js';
 import { extractContent } from '../src/fetch/extract.js';
 import { filterNoise } from '../src/fetch/noise.js';
-import { MAX_RAW_HTML_BYTES, MAX_SNAPSHOT_TEXT_BYTES, truncateUtf8 } from '../src/fetch/storage.js';
+import { truncateUtf8 } from '../src/fetch/storage.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 describe('Text extraction spacing, noise filter, LCS diff, and sanitization', () => {
@@ -84,8 +84,10 @@ describe('Text extraction spacing, noise filter, LCS diff, and sanitization', ()
   });
 
   it('caps snapshot text at 2 MB and raw HTML at 5 MB on UTF-8 boundaries', () => {
-    expect(MAX_SNAPSHOT_TEXT_BYTES).toBe(2 * 1024 * 1024);
-    expect(MAX_RAW_HTML_BYTES).toBe(5 * 1024 * 1024);
+    expect(CONFIG_DEFAULTS.snapshotMaxTextBytes).toBe(2 * 1024 * 1024);
+    expect(CONFIG_DEFAULTS.snapshotMaxRawHtmlBytes).toBe(5 * 1024 * 1024);
+    expect(CONFIG_DEFAULTS.maxTextBytes).toBe(2 * 1024 * 1024);
+    expect(CONFIG_DEFAULTS.diffMaxLcsLines).toBe(2500);
 
     const multiByte = '€'.repeat(100); // 300 bytes
     const capped = truncateUtf8(multiByte, 10);

@@ -18,6 +18,7 @@ import {
   vetUrl,
   type DnsLookupFn,
 } from '../src/fetch/ssrf.js';
+import { fetchLimits, proxyLimits } from './helpers/fetch-limits.js';
 import { createSelfSignedCert } from './helpers/self-signed-cert.js';
 
 const FAKE_DNS_MAP: Record<string, Array<{ address: string; family: 4 | 6 }>> = {
@@ -240,6 +241,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
         safeFetchStatic(
           {
             url,
+            ...fetchLimits(),
             userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
           },
           { dnsLookup: fakeDnsLookup },
@@ -276,7 +278,10 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
 
     for (const [url, code] of redirectTargets) {
       await expect(
-        safeFetchStatic({ url, userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)' }, hooks),
+        safeFetchStatic(
+          { url, ...fetchLimits(), userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)' },
+          hooks,
+        ),
       ).rejects.toMatchObject({ code });
     }
   });
@@ -286,6 +291,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
       safeFetchStatic(
         {
           url: 'http://public.example/loop-1',
+          ...fetchLimits(),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
         },
         makeFixtureHooks(),
@@ -305,6 +311,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
       safeFetchStatic(
         {
           url: 'http://public.example/forbidden-403',
+          ...fetchLimits(),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
         },
         hooks,
@@ -315,6 +322,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
       safeFetchStatic(
         {
           url: 'http://public.example/ratelimit-429',
+          ...fetchLimits(),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
         },
         hooks,
@@ -331,7 +339,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
       safeFetchStatic(
         {
           url: 'http://public.example/large-wire',
-          maxBytes: 1024,
+          ...fetchLimits({ maxBytes: 1024 }),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
         },
         hooks,
@@ -342,8 +350,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
       safeFetchStatic(
         {
           url: 'http://public.example/zip-bomb',
-          maxBytes: 1024 * 1024,
-          maxDecompressedBytes: 4096,
+          ...fetchLimits({ maxBytes: 1024 * 1024, maxDecompressedBytes: 4096 }),
           userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
         },
         hooks,
@@ -355,6 +362,7 @@ describe('SSRF Guard (Layer 1 — unmodified production rules)', () => {
     const res = await safeFetchStatic(
       {
         url: 'http://public.example/ok',
+        ...fetchLimits(),
         include: ['text', 'html'],
         userAgent: 'NamekartFetch/1.0 (+https://example.com/bot)',
       },
@@ -639,6 +647,7 @@ describe('SSRF Guard (Layer 2 — Browser mode & filtering proxy)', { timeout: 9
   it('filtering proxy rejects HTTPS CONNECT to blocked IPs, metadata, ports, and rebinding DNS', async () => {
     const proxyBlocked: BlockedProxyEvent[] = [];
     const proxy = await startFilteringProxy({
+      ...proxyLimits(),
       dnsLookup: fakeDnsLookup,
       onBlocked: (ev) => proxyBlocked.push(ev),
     });

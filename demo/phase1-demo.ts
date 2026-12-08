@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import { Agent } from 'undici';
-import type { AppConfig } from '../src/config.js';
+import { withDefaults, type AppConfig } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
@@ -103,7 +103,7 @@ async function main(): Promise<void> {
     },
   };
 
-  const demoConfig: AppConfig = {
+  const demoConfig: AppConfig = withDefaults({
     port: 0,
     host: '127.0.0.1',
     logLevel: 'silent',
@@ -124,7 +124,7 @@ async function main(): Promise<void> {
     domainMinIntervalMs: 50,
     robotsCacheTtlMs: 86_400_000,
     metricsToken: null,
-  };
+  });
 
   const app = await buildServer({
     config: demoConfig,

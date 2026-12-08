@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Agent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { AppConfig } from '../src/config.js';
+import { withDefaults, type AppConfig } from '../src/config.js';
 import { BrowserPool } from '../src/fetch/browser-pool.js';
 import { DomainRateLimiter } from '../src/fetch/rate-limit.js';
 import { RobotsChecker } from '../src/fetch/robots.js';
@@ -62,7 +62,7 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
 
   beforeAll(async () => {
     tempShotsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fetch-api-shots-'));
-    testConfig = {
+    testConfig = withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -83,7 +83,7 @@ describe('Token Auth & Fastify Phase 1+2+3 API', { timeout: 90_000 }, () => {
       domainMinIntervalMs: 1,
       robotsCacheTtlMs: 86_400_000,
       metricsToken: null,
-    };
+    });
 
     fixtureServer = http.createServer((req, res) => {
       if (req.url === '/robots.txt') {

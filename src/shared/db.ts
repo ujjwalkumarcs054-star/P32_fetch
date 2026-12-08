@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Client, Pool } from 'pg';
+import { CONFIG_DEFAULTS } from '../config.js';
 
 export interface RoleBootstrapOptions {
   fetchDbUser: string;
@@ -158,8 +159,17 @@ export async function ensureRuntimeRolesAndSchemas(
 
 export async function grantRuntimeSchemaPrivileges(
   pool: Pool,
-  opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser' | 'signalsRoDbUser'>,
+  opts: Pick<RoleBootstrapOptions, 'fetchDbUser' | 'signalsDbUser' | 'signalsRoDbUser'> & {
+    /** `signals_ro` statement timeout in ms (SIGNALS_RO_STATEMENT_TIMEOUT_MS); defaults to the config default. */
+    signalsRoStatementTimeoutMs?: number;
+  },
 ): Promise<void> {
+  const statementTimeoutMs = Math.trunc(
+    opts.signalsRoStatementTimeoutMs ?? CONFIG_DEFAULTS.signalsRoStatementTimeoutMs,
+  );
+  if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs <= 0) {
+    throw new Error('signalsRoStatementTimeoutMs must be a positive integer');
+  }
   await runWithConcurrentCatalogRetry(pool, async (client) => {
     const dbRes = await client.query<{ db: string }>('SELECT current_database() AS db');
     const currentDb = dbRes.rows[0]?.db;
@@ -229,16 +239,41 @@ export async function grantRuntimeSchemaPrivileges(
       }
     }
     await client.query(`ALTER ROLE ${signalsRoIdent} IN DATABASE ${dbIdent} SET search_path = "signals"`);
-    await client.query(`ALTER ROLE ${signalsRoIdent} IN DATABASE ${dbIdent} SET statement_timeout = '5s'`);
+    await client.query(
+      `ALTER ROLE ${signalsRoIdent} IN DATABASE ${dbIdent} SET statement_timeout = '${statementTimeoutMs}ms'`,
+    );
   });
 }
 
-export function createPool(connectionString: string): Pool {
+export interface PoolLimits {
+  /** DB_POOL_MAX */
+  max?: number;
+  /** DB_IDLE_TIMEOUT_MS */
+  idleTimeoutMillis?: number;
+  /** DB_CONNECT_TIMEOUT_MS */
+  connectionTimeoutMillis?: number;
+}
+
+/** Pool limits from a loaded config (DB_POOL_MAX, DB_IDLE_TIMEOUT_MS, DB_CONNECT_TIMEOUT_MS). */
+export function poolLimitsFromConfig(config: {
+  dbPoolMax: number;
+  dbIdleTimeoutMs: number;
+  dbConnectTimeoutMs: number;
+}): PoolLimits {
+  return {
+    max: config.dbPoolMax,
+    idleTimeoutMillis: config.dbIdleTimeoutMs,
+    connectionTimeoutMillis: config.dbConnectTimeoutMs,
+  };
+}
+
+/** Callers with a loaded config pass its pool limits; omitted values use the config defaults. */
+export function createPool(connectionString: string, limits: PoolLimits = {}): Pool {
   return new Pool({
     connectionString,
-    max: 10,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
+    max: limits.max ?? CONFIG_DEFAULTS.dbPoolMax,
+    idleTimeoutMillis: limits.idleTimeoutMillis ?? CONFIG_DEFAULTS.dbIdleTimeoutMs,
+    connectionTimeoutMillis: limits.connectionTimeoutMillis ?? CONFIG_DEFAULTS.dbConnectTimeoutMs,
   });
 }
 

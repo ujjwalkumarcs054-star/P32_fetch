@@ -108,7 +108,14 @@ export async function registerFetchRoutes(
   deps: FetchRouteDeps,
 ): Promise<void> {
   const requireAuth = makeAuthHook(deps.tokenStore);
-  const snapshotStore = deps.snapshotStore ?? createMemorySnapshotStore();
+  const snapshotStore =
+    deps.snapshotStore ??
+    createMemorySnapshotStore({
+      maxTextBytes: deps.config.snapshotMaxTextBytes,
+      maxRawHtmlBytes: deps.config.snapshotMaxRawHtmlBytes,
+      rawHtmlRetentionDays: deps.config.retentionRawHtmlDays,
+      maxListedSnapshots: deps.config.retentionSnapshotsPerKey,
+    });
   const memoryLogTotals = new Map<
     string,
     { total_requests: number; ok_requests: number; error_requests: number; total_bytes: number }
@@ -309,6 +316,8 @@ export async function registerFetchRoutes(
               timeoutMs: remainingTimeoutMs,
               userAgent: deps.config.userAgent,
               maxDecompressedBytes: deps.config.maxDecompressedBytes,
+              maxRedirects: deps.config.fetchMaxRedirects,
+              maxTextBytes: deps.config.maxTextBytes,
               robotsChecker: deps.robotsChecker,
               rateLimiter: deps.rateLimiter,
             },
@@ -338,6 +347,8 @@ export async function registerFetchRoutes(
               timeoutMs: Math.min(remainingTimeoutMs, deps.config.defaultTimeoutMs),
               userAgent: deps.config.userAgent,
               maxDecompressedBytes: deps.config.maxDecompressedBytes,
+              maxRedirects: deps.config.fetchMaxRedirects,
+              maxTextBytes: deps.config.maxTextBytes,
               robotsChecker: deps.robotsChecker,
               rateLimiter: deps.rateLimiter,
             },
@@ -353,7 +364,10 @@ export async function registerFetchRoutes(
             (isHtml &&
               staticRes.status >= 200 &&
               staticRes.status < 400 &&
-              isEmptyJsShell(staticRes.internal.body, staticRes.text));
+              isEmptyJsShell(staticRes.internal.body, staticRes.text, {
+                minTextChars: deps.config.autoShellMinTextChars,
+                markerTextChars: deps.config.autoShellMarkerTextChars,
+              }));
 
           if (needsRender) {
             const elapsedMs = Math.round(performance.now() - startTime);
@@ -635,8 +649,11 @@ export async function registerFetchRoutes(
           message: 'Query parameter "key" is required',
         });
       }
-      const parsedLimit = request.query.limit ? Number.parseInt(request.query.limit, 10) : 30;
-      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 30;
+      const defaultListLimit = deps.config.retentionSnapshotsPerKey;
+      const parsedLimit = request.query.limit
+        ? Number.parseInt(request.query.limit, 10)
+        : defaultListLimit;
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : defaultListLimit;
       const items = await snapshotStore.listSnapshotsByKey(key, request.caller!.callerName, limit);
       if (items.length === 0) {
         return reply.code(404).send({
@@ -711,7 +728,9 @@ export async function registerFetchRoutes(
           return reply.code(404).send({ error: 'not_found', message: 'Snapshot "b" not found' });
         }
 
-        return reply.code(200).send(diffTexts(snapA.text, snapB.text));
+        return reply
+          .code(200)
+          .send(diffTexts(snapA.text, snapB.text, deps.config.diffMaxLcsLines));
       } catch (err) {
         if (err instanceof FetchServiceError) {
           return reply.code(err.httpStatus).send({ error: err.code, message: err.message });

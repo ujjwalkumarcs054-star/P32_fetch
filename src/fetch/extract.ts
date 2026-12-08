@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
+import { CONFIG_DEFAULTS } from '../config.js';
 
 export type IncludeField = 'text' | 'html' | 'links' | 'meta';
 
@@ -54,8 +55,6 @@ export class FetchServiceError extends Error {
   }
 }
 
-export const MAX_EXTRACTED_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB extracted text cap
-
 export function sha256Prefixed(input: string | Buffer): string {
   return `sha256:${crypto.createHash('sha256').update(input).digest('hex')}`;
 }
@@ -89,6 +88,8 @@ export function extractContent(
   rawBody: string,
   contentType: string,
   includeSet: Set<IncludeField>,
+  /** Extracted-text cap in bytes (FETCH_MAX_TEXT_BYTES). */
+  maxTextBytes: number = CONFIG_DEFAULTS.maxTextBytes,
 ): {
   title: string | null;
   text: string;
@@ -154,8 +155,8 @@ export function extractContent(
 
   let truncated = false;
   const textBuffer = Buffer.from(extractedText, 'utf8');
-  if (textBuffer.length > MAX_EXTRACTED_TEXT_BYTES) {
-    extractedText = textBuffer.subarray(0, MAX_EXTRACTED_TEXT_BYTES).toString('utf8');
+  if (textBuffer.length > maxTextBytes) {
+    extractedText = textBuffer.subarray(0, maxTextBytes).toString('utf8');
     truncated = true;
   }
 
@@ -173,7 +174,14 @@ export function extractContent(
  * Heuristic check for auto mode: returns true if an HTML response has scripts
  * and almost no visible static text (typical SPA / client-rendered JS shell).
  */
-export function isEmptyJsShell(rawHtml: string, extractedText: string): boolean {
+export function isEmptyJsShell(
+  rawHtml: string,
+  extractedText: string,
+  thresholds: { minTextChars: number; markerTextChars: number } = {
+    minTextChars: CONFIG_DEFAULTS.autoShellMinTextChars,
+    markerTextChars: CONFIG_DEFAULTS.autoShellMarkerTextChars,
+  },
+): boolean {
   const lower = rawHtml.toLowerCase();
   if (!lower.includes('<script')) {
     return false;
@@ -182,7 +190,7 @@ export function isEmptyJsShell(rawHtml: string, extractedText: string): boolean 
   if (cleanLen === 0) {
     return true;
   }
-  if (cleanLen < 200) {
+  if (cleanLen < thresholds.minTextChars) {
     return (
       lower.includes('id="root"') ||
       lower.includes("id='root'") ||
@@ -191,7 +199,7 @@ export function isEmptyJsShell(rawHtml: string, extractedText: string): boolean 
       lower.includes('id="__next"') ||
       lower.includes('id="__nuxt"') ||
       lower.includes('<noscript') ||
-      cleanLen < 60
+      cleanLen < thresholds.markerTextChars
     );
   }
   return false;

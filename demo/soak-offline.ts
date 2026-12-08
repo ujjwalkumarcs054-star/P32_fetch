@@ -298,7 +298,11 @@ async function main(): Promise<void> {
     dbUrl.hostname = '127.0.0.1';
     dbUrl.port = '15432';
   }
-  const pool = createPool(dbUrl.toString());
+  const pool = createPool(dbUrl.toString(), {
+    max: config.dbPoolMax,
+    idleTimeoutMillis: config.dbIdleTimeoutMs,
+    connectionTimeoutMillis: config.dbConnectTimeoutMs,
+  });
 
   const secrets: string[] = [metricsToken];
   for (const url of [config.databaseUrl, config.signalsRoDatabaseUrl]) {

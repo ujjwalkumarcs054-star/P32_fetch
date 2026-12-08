@@ -1,3 +1,4 @@
+import { CONFIG_DEFAULTS } from '../config.js';
 import { FetchServiceError, ROBOTS_BLOCK_REASONS, type RobotsBlockReason } from './extract.js';
 import { safeFetchStatic, type SafeFetchTestHooks } from './safe-fetch.js';
 
@@ -79,7 +80,11 @@ export interface ParsedRobots {
   ruleGroup: 'user_agent' | 'wildcard';
 }
 
-export function parseRobotsTxt(content: string, botName = 'namekartfetch'): ParsedRobots {
+export function parseRobotsTxt(
+  content: string,
+  botName = 'namekartfetch',
+  crawlDelayCapMs: number = CONFIG_DEFAULTS.crawlDelayCapMs,
+): ParsedRobots {
   const lines = content.split(/\r?\n/);
   interface Group {
     agents: string[];
@@ -136,7 +141,7 @@ export function parseRobotsTxt(content: string, botName = 'namekartfetch'): Pars
     } else if (directive === 'crawl-delay') {
       const sec = Number.parseFloat(value);
       if (Number.isFinite(sec) && sec > 0) {
-        const ms = Math.min(Math.round(sec * 1000), 60_000);
+        const ms = Math.min(Math.round(sec * 1000), crawlDelayCapMs);
         current.crawlDelayMs =
           current.crawlDelayMs === null ? ms : Math.max(current.crawlDelayMs, ms);
       }
@@ -273,23 +278,24 @@ function classifyRobotsErrorReason(err: unknown): RobotsBlockReason {
 
 export interface RobotsCheckerOptions {
   userAgent: string;
-  positiveTtlMs?: number; // default 24h
-  negativeTtlMs?: number; // default 5m
+  /** Defaults come from config (ROBOTS_CACHE_TTL_MS, ROBOTS_NEGATIVE_CACHE_TTL_MS, ROBOTS_FETCH_TIMEOUT_MS, ...). */
+  positiveTtlMs?: number;
+  negativeTtlMs?: number;
   fetchTimeoutMs?: number;
+  crawlDelayCapMs?: number;
+  maxRedirects?: number;
   denylist?: readonly string[];
   now?: () => number;
   testHooks?: SafeFetchTestHooks;
 }
-
-const DEFAULT_POSITIVE_TTL_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_NEGATIVE_TTL_MS = 5 * 60 * 1000;
-const DEFAULT_ROBOTS_TIMEOUT_MS = 5_000;
 
 export class RobotsChecker {
   private readonly userAgent: string;
   private readonly positiveTtlMs: number;
   private readonly negativeTtlMs: number;
   private readonly fetchTimeoutMs: number;
+  private readonly crawlDelayCapMs: number;
+  private readonly maxRedirects: number;
   private readonly denylist: readonly string[];
   private readonly now: () => number;
   private readonly testHooks: SafeFetchTestHooks | undefined;
@@ -298,9 +304,11 @@ export class RobotsChecker {
 
   constructor(options: RobotsCheckerOptions) {
     this.userAgent = options.userAgent;
-    this.positiveTtlMs = options.positiveTtlMs ?? DEFAULT_POSITIVE_TTL_MS;
-    this.negativeTtlMs = options.negativeTtlMs ?? DEFAULT_NEGATIVE_TTL_MS;
-    this.fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_ROBOTS_TIMEOUT_MS;
+    this.positiveTtlMs = options.positiveTtlMs ?? CONFIG_DEFAULTS.robotsCacheTtlMs;
+    this.negativeTtlMs = options.negativeTtlMs ?? CONFIG_DEFAULTS.robotsNegativeCacheTtlMs;
+    this.fetchTimeoutMs = options.fetchTimeoutMs ?? CONFIG_DEFAULTS.robotsFetchTimeoutMs;
+    this.crawlDelayCapMs = options.crawlDelayCapMs ?? CONFIG_DEFAULTS.crawlDelayCapMs;
+    this.maxRedirects = options.maxRedirects ?? CONFIG_DEFAULTS.fetchMaxRedirects;
     this.denylist = options.denylist ?? HARD_DENYLIST_DOMAINS;
     this.now = options.now ?? (() => Date.now());
     this.testHooks = options.testHooks;
@@ -324,12 +332,13 @@ export class RobotsChecker {
           timeoutMs: this.fetchTimeoutMs,
           userAgent: this.userAgent,
           maxDecompressedBytes: 1024 * 1024,
+          maxRedirects: this.maxRedirects,
         },
         this.testHooks,
       );
 
       if (res.status === 200) {
-        const parsed = parseRobotsTxt(res.internal.body, 'namekartfetch');
+        const parsed = parseRobotsTxt(res.internal.body, 'namekartfetch', this.crawlDelayCapMs);
         return {
           kind: 'parsed',
           parsed,

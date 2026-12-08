@@ -26,10 +26,14 @@ export { FetchServiceError, type FetchErrorCode, type IncludeField };
 export interface SafeFetchRequest {
   url: string;
   include?: IncludeField[];
-  maxBytes?: number;
-  timeoutMs?: number;
+  /** Limits are passed in from config; there are no fallbacks in this module. */
+  maxBytes: number;
+  timeoutMs: number;
   userAgent: string;
-  maxDecompressedBytes?: number;
+  maxDecompressedBytes: number;
+  maxRedirects: number;
+  /** Extracted-text cap (FETCH_MAX_TEXT_BYTES); omitted means the extractor's config default. */
+  maxTextBytes?: number;
   robotsChecker?: RobotsChecker;
   rateLimiter?: DomainRateLimiter;
 }
@@ -77,7 +81,6 @@ export interface SafeFetchTestHooks {
   createDispatcher?: (vetted: VettedTarget) => Dispatcher;
 }
 
-const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 function createPinnedDispatcher(vetted: VettedTarget, timeoutMs: number): Agent {
@@ -222,9 +225,10 @@ export async function safeFetchStatic(
   testHooks?: SafeFetchTestHooks,
 ): Promise<SafeFetchResult> {
   const totalStart = performance.now();
-  const timeoutMs = request.timeoutMs ?? 10_000;
-  const maxWireBytes = request.maxBytes ?? 5 * 1024 * 1024;
-  const maxDecompressedBytes = request.maxDecompressedBytes ?? 20 * 1024 * 1024;
+  const timeoutMs = request.timeoutMs;
+  const maxWireBytes = request.maxBytes;
+  const maxDecompressedBytes = request.maxDecompressedBytes;
+  const maxRedirects = request.maxRedirects;
   const dnsLookup = testHooks?.dnsLookup ?? systemDnsLookup;
 
   const controller = new AbortController();
@@ -235,7 +239,7 @@ export async function safeFetchStatic(
   let totalDnsMs = 0;
 
   try {
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
       if (hop > 0 && request.robotsChecker) {
         try {
           const hopHost = new URL(currentUrl).hostname;
@@ -306,10 +310,10 @@ export async function safeFetchStatic(
               502,
             );
           }
-          if (hop >= MAX_REDIRECTS) {
+          if (hop >= maxRedirects) {
             throw new FetchServiceError(
               'render_failed',
-              `Exceeded maximum redirect limit of ${MAX_REDIRECTS}`,
+              `Exceeded maximum redirect limit of ${maxRedirects}`,
               502,
             );
           }
@@ -351,7 +355,7 @@ export async function safeFetchStatic(
         const includeSet = new Set<IncludeField>(request.include ?? ['text']);
         includeSet.add('text');
 
-        const extracted = extractContent(bodyText, contentType, includeSet);
+        const extracted = extractContent(bodyText, contentType, includeSet, request.maxTextBytes);
         const { cleanText } = filterNoise(extracted.text);
         const totalMs = Math.round(performance.now() - totalStart);
         const id = `ftc_${crypto.randomBytes(12).toString('hex')}`;

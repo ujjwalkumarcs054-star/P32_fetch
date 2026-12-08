@@ -1,3 +1,4 @@
+import { CONFIG_DEFAULTS } from '../config.js';
 import { filterNoise } from './noise.js';
 
 export interface DiffResult {
@@ -8,9 +9,7 @@ export interface DiffResult {
   noise_filtered: number;
 }
 
-const MAX_LCS_MATRIX_LINES = 2500;
-
-function computeLineLcsDiff(a: string[], b: string[]): {
+function computeLineLcsDiff(a: string[], b: string[], maxLcsLines: number): {
   added: string[];
   removed: string[];
   lcsLen: number;
@@ -19,7 +18,7 @@ function computeLineLcsDiff(a: string[], b: string[]): {
   const n = b.length;
 
   // Fallback for huge pages to avoid O(m*n) memory blowup under 3g cap
-  if (m > MAX_LCS_MATRIX_LINES || n > MAX_LCS_MATRIX_LINES) {
+  if (m > maxLcsLines || n > maxLcsLines) {
     const bSet = new Set(b);
     const aSet = new Set(a);
     const removed = a.filter((line) => !bSet.has(line));
@@ -80,10 +79,19 @@ function computeLineLcsDiff(a: string[], b: string[]): {
  * Computes a noise-filtered, line-level LCS diff between two text snapshots.
  * Written fresh (no reference/diff.js).
  */
-export function diffTexts(textA: string, textB: string): DiffResult {
+export function diffTexts(
+  textA: string,
+  textB: string,
+  /** Line count above which a cheaper approximation replaces the full LCS matrix (DIFF_MAX_LCS_LINES). */
+  maxLcsLines: number = CONFIG_DEFAULTS.diffMaxLcsLines,
+): DiffResult {
   const cleanA = filterNoise(textA);
   const cleanB = filterNoise(textB);
-  const { added, removed, lcsLen } = computeLineLcsDiff(cleanA.cleanLines, cleanB.cleanLines);
+  const { added, removed, lcsLen } = computeLineLcsDiff(
+    cleanA.cleanLines,
+    cleanB.cleanLines,
+    maxLcsLines,
+  );
 
   const totalLines = cleanA.cleanLines.length + cleanB.cleanLines.length;
   const similarity =

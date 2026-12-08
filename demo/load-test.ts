@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Agent } from 'undici';
-import type { AppConfig } from '../src/config.js';
+import { withDefaults, type AppConfig } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { generateRawToken, hashToken, type TokenStore } from '../src/shared/auth.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
@@ -86,7 +86,7 @@ async function main(): Promise<void> {
     },
   };
 
-  const config: AppConfig = {
+  const config: AppConfig = withDefaults({
     port: 0,
     host: '127.0.0.1',
     logLevel: 'silent',
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
     domainMinIntervalMs: 1,
     robotsCacheTtlMs: 86_400_000,
     metricsToken,
-  };
+  });
 
   const dnsLookup = async (hostname: string) => {
     if (hostname === 'fixture.example') {

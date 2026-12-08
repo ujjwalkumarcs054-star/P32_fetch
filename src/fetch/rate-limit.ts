@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { CONFIG_DEFAULTS } from '../config.js';
 import { FetchServiceError } from './extract.js';
 
 export interface CallerCurrentUsage {
@@ -146,26 +147,29 @@ export function createMemoryUsageLimiter(now: () => number = () => Date.now()): 
 }
 
 export interface DomainRateLimiterOptions {
-  minIntervalMs?: number; // default 2000 ms
-  maxSleepMs?: number; // default 2000 ms
+  /** Defaults come from config: DOMAIN_MIN_INTERVAL_MS, DOMAIN_MAX_SLEEP_MS, RETRY_AFTER_CAP_MS. */
+  minIntervalMs?: number;
+  maxSleepMs?: number;
+  retryAfterCapMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
 
-const DEFAULT_MIN_INTERVAL_MS = 2_000;
-const DEFAULT_MAX_SLEEP_MS = 2_000;
-
-export function parseRetryAfterMs(headerValue: string | undefined, nowMs: number): number | null {
+export function parseRetryAfterMs(
+  headerValue: string | undefined,
+  nowMs: number,
+  capMs: number = CONFIG_DEFAULTS.retryAfterCapMs,
+): number | null {
   if (!headerValue) return null;
   const trimmed = headerValue.trim();
   if (/^\d+$/.test(trimmed)) {
     const sec = Number.parseInt(trimmed, 10);
-    return sec > 0 ? Math.min(sec * 1000, 300_000) : null;
+    return sec > 0 ? Math.min(sec * 1000, capMs) : null;
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
     const diff = dateMs - nowMs;
-    return diff > 0 ? Math.min(diff, 300_000) : null;
+    return diff > 0 ? Math.min(diff, capMs) : null;
   }
   return null;
 }
@@ -178,13 +182,15 @@ export function parseRetryAfterMs(headerValue: string | undefined, nowMs: number
 export class DomainRateLimiter {
   private readonly minIntervalMs: number;
   private readonly maxSleepMs: number;
+  private readonly retryAfterCapMs: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly nextAllowedAt = new Map<string, number>();
 
   constructor(options: DomainRateLimiterOptions = {}) {
-    this.minIntervalMs = options.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS;
-    this.maxSleepMs = options.maxSleepMs ?? DEFAULT_MAX_SLEEP_MS;
+    this.minIntervalMs = options.minIntervalMs ?? CONFIG_DEFAULTS.domainMinIntervalMs;
+    this.maxSleepMs = options.maxSleepMs ?? CONFIG_DEFAULTS.domainMaxSleepMs;
+    this.retryAfterCapMs = options.retryAfterCapMs ?? CONFIG_DEFAULTS.retryAfterCapMs;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
@@ -195,7 +201,7 @@ export class DomainRateLimiter {
 
   recordRetryAfter(hostname: string, retryAfterHeader: string | undefined): void {
     const nowMs = this.now();
-    const waitMs = parseRetryAfterMs(retryAfterHeader, nowMs);
+    const waitMs = parseRetryAfterMs(retryAfterHeader, nowMs, this.retryAfterCapMs);
     if (waitMs === null) return;
     const domain = this.normalizeDomain(hostname);
     const current = this.nextAllowedAt.get(domain) ?? 0;
