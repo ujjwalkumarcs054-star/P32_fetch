@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import { formatPrecisionSampleCsv, selectPrecisionSample } from '../src/p32/precision.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 function replaceDbHostForHostRunner(rawUrl: string): string {
@@ -20,17 +20,19 @@ async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       seed: { type: 'string' },
-      limit: { type: 'string', default: '50' },
+      // Default sample size comes from config (P32_PRECISION_SAMPLE_SIZE); --limit overrides it per run.
+      limit: { type: 'string' },
       out: { type: 'string' },
     },
   });
 
-  const limit = Number.parseInt(values.limit, 10);
+  const config = loadConfig();
+  const limit =
+    values.limit !== undefined ? Number.parseInt(values.limit, 10) : config.p32PrecisionSampleSize;
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
     throw new Error('--limit must be an integer between 1 and 1000');
   }
 
-  const config = loadConfig();
   const rawSignalsConn = config.signalsRoDatabaseUrl ?? config.signalsDatabaseUrl;
   if (!rawSignalsConn) {
     throw new Error(
@@ -40,18 +42,19 @@ async function main(): Promise<void> {
   const fetchDbUrl = replaceDbHostForHostRunner(config.databaseUrl);
   const signalsConn = replaceDbHostForHostRunner(rawSignalsConn);
 
-  const fetchPool = createPool(fetchDbUrl);
+  const fetchPool = createPool(fetchDbUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(signalsConn);
+  const signalsPool = createPool(signalsConn, poolLimitsFromConfig(config));
   try {
     const sample = await selectPrecisionSample(signalsPool, {
       ...(values.seed ? { seed: values.seed } : {}),
       limit,
+      techGroups: config.p32TechIndustryGroups,
     });
     const csv = formatPrecisionSampleCsv(sample.rows);
 

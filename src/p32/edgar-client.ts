@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { Agent, fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse } from 'undici';
-import { SEC_HARD_MAX_RPS } from '../config.js';
+import { CONFIG_DEFAULTS, SEC_RATE_CEILING_RPS, type ConfigLimits } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 
 export const SEC_RATE_ADVISORY_LOCK_ID = 70320001;
@@ -10,8 +10,9 @@ export const ALLOWED_SEC_ORIGINS = new Set<string>([
   'https://data.sec.gov',
 ]);
 
-export const SEC_PAUSE_ON_BLOCK_MS = 10 * 60 * 1000; // 10 minutes on 403/429
-export const SEC_DEFAULT_MAX_XML_BYTES = 10 * 1024 * 1024; // 10 MB
+/** Aliases of the config defaults (single source: src/config.ts). */
+export const SEC_PAUSE_ON_BLOCK_MS = CONFIG_DEFAULTS.secPauseOnBlockMs;
+export const SEC_DEFAULT_MAX_XML_BYTES = CONFIG_DEFAULTS.formDMaxBytes;
 
 export type EdgarErrorCode =
   | 'missing_user_agent'
@@ -199,17 +200,64 @@ export interface EdgarClientOptions {
   /** Shared Postgres pool to build mandatory PgSecRateGate, or explicit SecRateGate. */
   signalsPool?: Pool;
   rateGate?: SecRateGate;
-  /** Hard-capped in code at SEC_HARD_MAX_RPS (3 req/s). Config may lower but never raise it. */
+  /** Requests per second; the client caps it at SEC_RATE_CEILING_RPS (10). Default: CONFIG_DEFAULTS.secMaxRps (3). */
   maxRps?: number;
   maxRetries?: number;
   baseBackoffMs?: number;
+  /** Floor (10 min) is enforced by loadConfig at startup, not here, so offline tests may inject short pauses. */
   pauseOnBlockMs?: number;
   maxResponseBytes?: number;
   requestTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  maxRedirects?: number;
+  /** Abort after this many consecutive 403s. Ceiling (3) is enforced by loadConfig at startup. */
+  abortConsecutive403?: number;
   maxTotalRequests?: number;
   abortOnAny403?: boolean;
   maxConsecutive429BeforeAbort?: number;
   testHooks?: EdgarTestHooks;
+}
+
+/**
+ * Client settings taken from the loaded config (rate, timeouts, redirects, retries, backoff, pause, 403 abort,
+ * body cap). Callers add secUserAgent, the rate gate and any run-specific cap (retries 0, request budget...).
+ */
+export function edgarClientOptionsFromConfig(
+  config: Pick<
+    ConfigLimits,
+    | 'secMaxRps'
+    | 'secRequestTimeoutMs'
+    | 'secConnectTimeoutMs'
+    | 'secMaxRedirects'
+    | 'secMaxRetries'
+    | 'secBackoffBaseMs'
+    | 'secPauseOnBlockMs'
+    | 'secAbortConsecutive403'
+    | 'formDMaxBytes'
+  >,
+): Pick<
+  EdgarClientOptions,
+  | 'maxRps'
+  | 'requestTimeoutMs'
+  | 'connectTimeoutMs'
+  | 'maxRedirects'
+  | 'maxRetries'
+  | 'baseBackoffMs'
+  | 'pauseOnBlockMs'
+  | 'abortConsecutive403'
+  | 'maxResponseBytes'
+> {
+  return {
+    maxRps: config.secMaxRps,
+    requestTimeoutMs: config.secRequestTimeoutMs,
+    connectTimeoutMs: config.secConnectTimeoutMs,
+    maxRedirects: config.secMaxRedirects,
+    maxRetries: config.secMaxRetries,
+    baseBackoffMs: config.secBackoffBaseMs,
+    pauseOnBlockMs: config.secPauseOnBlockMs,
+    abortConsecutive403: config.secAbortConsecutive403,
+    maxResponseBytes: config.formDMaxBytes,
+  };
 }
 
 const CONTACT_EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
@@ -505,7 +553,7 @@ function selectPrimaryXmlFromIndexJson(json: SecIndexJson): string | null {
 /**
  * Single-process SEC EDGAR client enforcing:
  * - Config-only SEC User-Agent with contact email
- * - Hard-capped <= 3 req/s rate limit across all requests and retries
+ * - Rate limit (default 3 req/s, ceiling 10 req/s) across all requests and retries
  * - HTTPS https://www.sec.gov and https://data.sec.gov only (no off-host redirects)
  * - 10-minute pause on 403/429 + exponential backoff
  */
@@ -518,6 +566,8 @@ export class EdgarClient {
   private readonly pauseOnBlockMs: number;
   private readonly maxResponseBytes: number;
   private readonly requestTimeoutMs: number;
+  private readonly maxRedirects: number;
+  private readonly abortConsecutive403: number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly rateGate: SecRateGate;
   private readonly dispatcher?: Dispatcher;
@@ -549,19 +599,22 @@ export class EdgarClient {
   constructor(options: EdgarClientOptions) {
     this.userAgent = validateSecUserAgent(options.secUserAgent);
 
-    const requestedRps = options.maxRps ?? SEC_HARD_MAX_RPS;
+    const requestedRps = options.maxRps ?? CONFIG_DEFAULTS.secMaxRps;
     if (!Number.isFinite(requestedRps) || requestedRps <= 0) {
       throw new EdgarClientError('invalid_index', 'SEC maxRps must be a positive finite number');
     }
-    // Hard code cap: config may lower rate below 3 req/s but never raise above 3 req/s.
-    this.effectiveMaxRps = Math.min(SEC_HARD_MAX_RPS, requestedRps);
+    // Hard ceiling in code: never above SEC's published limit, whatever the caller asks for.
+    this.effectiveMaxRps = Math.min(SEC_RATE_CEILING_RPS, requestedRps);
     this.minIntervalMs = Math.ceil(1000 / this.effectiveMaxRps);
 
-    this.maxRetries = options.maxRetries ?? 2;
-    this.baseBackoffMs = options.baseBackoffMs ?? 1000;
-    this.pauseOnBlockMs = options.pauseOnBlockMs ?? SEC_PAUSE_ON_BLOCK_MS;
-    this.maxResponseBytes = options.maxResponseBytes ?? SEC_DEFAULT_MAX_XML_BYTES;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
+    this.maxRetries = options.maxRetries ?? CONFIG_DEFAULTS.secMaxRetries;
+    this.baseBackoffMs = options.baseBackoffMs ?? CONFIG_DEFAULTS.secBackoffBaseMs;
+    // The safe-direction floor/ceiling for these two values are enforced by loadConfig at startup.
+    this.pauseOnBlockMs = options.pauseOnBlockMs ?? CONFIG_DEFAULTS.secPauseOnBlockMs;
+    this.abortConsecutive403 = options.abortConsecutive403 ?? CONFIG_DEFAULTS.secAbortConsecutive403;
+    this.maxResponseBytes = options.maxResponseBytes ?? CONFIG_DEFAULTS.formDMaxBytes;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? CONFIG_DEFAULTS.secRequestTimeoutMs;
+    this.maxRedirects = options.maxRedirects ?? CONFIG_DEFAULTS.secMaxRedirects;
     this.maxTotalRequests = options.maxTotalRequests;
     this.abortOnAny403 = options.abortOnAny403 ?? false;
     this.maxConsecutive429BeforeAbort = options.maxConsecutive429BeforeAbort;
@@ -585,7 +638,9 @@ export class EdgarClient {
     if (options.testHooks?.createDispatcher) {
       this.dispatcher = options.testHooks.createDispatcher();
     } else {
-      this.ownedAgent = new Agent({ connectTimeout: 10_000 });
+      this.ownedAgent = new Agent({
+        connectTimeout: options.connectTimeoutMs ?? CONFIG_DEFAULTS.secConnectTimeoutMs,
+      });
       this.dispatcher = this.ownedAgent;
     }
   }
@@ -635,7 +690,7 @@ export class EdgarClient {
   ): Promise<{ status: number; finalUrl: string; body: string }> {
     let currentUrl = validateSecUrl(rawUrl).toString();
     let redirects = 0;
-    const maxRedirects = 3;
+    const maxRedirects = this.maxRedirects;
     let attempt = 0;
 
     while (true) {
@@ -723,13 +778,13 @@ export class EdgarClient {
           await this.rateGate.triggerPause(this.pauseOnBlockMs);
           if (
             response.status === 403 &&
-            (this.abortOnAny403 || this.consecutive403Count >= 3)
+            (this.abortOnAny403 || this.consecutive403Count >= this.abortConsecutive403)
           ) {
             throw new EdgarClientError(
               'sec_rate_limited',
               this.abortOnAny403
                 ? 'SEC returned HTTP 403; aborting run immediately'
-                : 'SEC returned 3 consecutive HTTP 403 responses; aborting run',
+                : `SEC returned ${this.consecutive403Count} consecutive HTTP 403 responses; aborting run`,
               403,
             );
           }
@@ -750,7 +805,7 @@ export class EdgarClient {
           }
           throw new EdgarClientError(
             'sec_rate_limited',
-            `SEC returned HTTP ${response.status}; paused 10 minutes and exhausted retries`,
+            `SEC returned HTTP ${response.status}; paused ${Math.round(this.pauseOnBlockMs / 60_000)} minutes and exhausted retries`,
             response.status,
           );
         }

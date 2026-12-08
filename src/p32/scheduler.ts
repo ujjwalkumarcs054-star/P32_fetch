@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { CONFIG_DEFAULTS, type ConfigLimits } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import { sendSlackAlert, type SlackAlertTestHooks } from './alerts.js';
 import {
@@ -6,16 +7,64 @@ import {
   enumerateCalendarDays,
   reconcileWeeklyIndex,
   recordCollectorRun,
+  type CollectorOptions,
   type CollectRunResult,
   type WeeklyReconcileResult,
 } from './collector.js';
 import type { EdgarClient } from './edgar-client.js';
 
-export const MIN_DAILY_ATTEMPT_SPACING_MS = 6 * 60 * 60 * 1000; // 6 hours
-export const DAILY_CATCHUP_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
-export const STALE_SUCCESS_ALERT_THRESHOLD_MS = 26 * 60 * 60 * 1000; // 26 hours
-export const DAILY_ALERT_FAILURE_RATIO = 0.05; // Alert when > 5% of day's filings fail
-export const SCHEDULER_TICK_MS = 60_000;
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Scheduler thresholds. Production builds these from config with schedulerLimitsFromConfig. */
+export interface SchedulerLimits {
+  minAttemptSpacingMs: number;
+  catchupMaxAgeMs: number;
+  staleAlertHours: number;
+  alertFailureRatio: number;
+  tickMs: number;
+  weeklyDayUtc: number;
+  dailyWindowDays: number;
+  weeklyWindowDays: number;
+}
+
+type SchedulerConfigFields = Pick<
+  ConfigLimits,
+  | 'p32SchedulerMinAttemptSpacingHours'
+  | 'p32SchedulerCatchupMaxAgeHours'
+  | 'p32StaleAlertHours'
+  | 'p32AlertFailureRatio'
+  | 'p32SchedulerTickMs'
+  | 'p32SchedulerWeeklyDayUtc'
+  | 'p32SchedulerDailyWindowDays'
+  | 'p32SchedulerWeeklyWindowDays'
+>;
+
+/** The 6-hour spacing floor is enforced by loadConfig at startup (P32_SCHEDULER_MIN_ATTEMPT_SPACING_HOURS). */
+export function schedulerLimitsFromConfig(c: SchedulerConfigFields): SchedulerLimits {
+  return {
+    minAttemptSpacingMs: c.p32SchedulerMinAttemptSpacingHours * HOUR_MS,
+    catchupMaxAgeMs: c.p32SchedulerCatchupMaxAgeHours * HOUR_MS,
+    staleAlertHours: c.p32StaleAlertHours,
+    alertFailureRatio: c.p32AlertFailureRatio,
+    tickMs: c.p32SchedulerTickMs,
+    weeklyDayUtc: c.p32SchedulerWeeklyDayUtc,
+    dailyWindowDays: c.p32SchedulerDailyWindowDays,
+    weeklyWindowDays: c.p32SchedulerWeeklyWindowDays,
+  };
+}
+
+export const DEFAULT_SCHEDULER_LIMITS: SchedulerLimits = schedulerLimitsFromConfig(CONFIG_DEFAULTS);
+
+function resolveLimits(limits: SchedulerLimits | undefined): SchedulerLimits {
+  return limits ?? DEFAULT_SCHEDULER_LIMITS;
+}
+
+/** Aliases of the config defaults (single source: src/config.ts). */
+export const MIN_DAILY_ATTEMPT_SPACING_MS = DEFAULT_SCHEDULER_LIMITS.minAttemptSpacingMs;
+export const DAILY_CATCHUP_MAX_AGE_MS = DEFAULT_SCHEDULER_LIMITS.catchupMaxAgeMs;
+export const STALE_SUCCESS_ALERT_THRESHOLD_MS = DEFAULT_SCHEDULER_LIMITS.staleAlertHours * HOUR_MS;
+export const DAILY_ALERT_FAILURE_RATIO = DEFAULT_SCHEDULER_LIMITS.alertFailureRatio;
+export const SCHEDULER_TICK_MS = DEFAULT_SCHEDULER_LIMITS.tickMs;
 
 export interface DailyScheduleDecision {
   run: boolean;
@@ -41,6 +90,12 @@ export interface SchedulerCycleOptions {
   weeklyHourUtc: number;
   environment: string;
   slackWebhookUrl: string | null;
+  /** Scheduler thresholds from config (defaults to the config defaults when omitted, e.g. in tests). */
+  limits?: SchedulerLimits;
+  /** Collector settings from config (permanent-failure attempts, 403 abort, reconcile ratio, vehicle rules). */
+  collectorOptions?: CollectorOptions;
+  /** Slack webhook timeout from config. */
+  slackTimeoutMs?: number;
   /** Code-injected clock strictly for deterministic offline unit/integration tests. */
   nowFn?: () => Date;
   /** Code-injected Slack dispatcher strictly for offline tests/demos. */
@@ -79,25 +134,27 @@ export function buildQuarterlyFormIndexUrl(day: string): string {
 
 /**
  * Decides whether a scheduled or catch-up daily SEC collection should start,
- * enforcing the hard >= 6-hour minimum spacing between daily attempts of any status.
+ * enforcing the configured minimum spacing (config floor: 6 hours) between daily attempts of any status.
  */
 export function shouldRunDailyCycle(params: {
   now: Date;
   lastDailyAttemptAt: Date | null;
   lastDailySuccessAt: Date | null;
   dailyHourUtc: number;
+  limits?: SchedulerLimits;
 }): DailyScheduleDecision {
+  const limits = resolveLimits(params.limits);
   const nowMs = params.now.getTime();
   if (
     params.lastDailyAttemptAt !== null &&
-    nowMs - params.lastDailyAttemptAt.getTime() < MIN_DAILY_ATTEMPT_SPACING_MS
+    nowMs - params.lastDailyAttemptAt.getTime() < limits.minAttemptSpacingMs
   ) {
     return { run: false, reason: 'attempt_spacing_6h' };
   }
 
   if (
     params.lastDailySuccessAt === null ||
-    nowMs - params.lastDailySuccessAt.getTime() > DAILY_CATCHUP_MAX_AGE_MS
+    nowMs - params.lastDailySuccessAt.getTime() > limits.catchupMaxAgeMs
   ) {
     return { run: true, reason: 'catchup_24h' };
   }
@@ -122,14 +179,15 @@ export function shouldRunDailyCycle(params: {
 }
 
 /**
- * Decides whether the weekly Sunday reconciliation should execute in the current UTC window.
+ * Decides whether the weekly reconciliation (Sunday UTC by default) should execute in the current UTC window.
  */
 export function shouldRunWeeklyCycle(params: {
   now: Date;
   lastWeeklyAttemptAt: Date | null;
   weeklyHourUtc: number;
+  limits?: SchedulerLimits;
 }): WeeklyScheduleDecision {
-  if (params.now.getUTCDay() !== 0) {
+  if (params.now.getUTCDay() !== resolveLimits(params.limits).weeklyDayUtc) {
     return { run: false, reason: 'not_due' };
   }
   const todayWindowMs = Date.UTC(
@@ -152,11 +210,12 @@ export function shouldRunWeeklyCycle(params: {
 
 /**
  * Determines whether a daily collector run crossed the alerting threshold:
- * unhandled exception, abort (e.g. 3 consecutive 403 responses), or >5% filings failed.
+ * unhandled exception, abort (e.g. 3 consecutive 403 responses), or more than the configured ratio (default 5%) of filings failed.
  */
 export function evaluateDailyAlertTrigger(params: {
   threw: boolean;
   result: CollectRunResult | null;
+  limits?: SchedulerLimits;
 }): { shouldAlert: boolean; alertType: 'run_failed' | 'run_aborted'; status: string } | null {
   if (params.threw || !params.result) {
     return { shouldAlert: true, alertType: 'run_failed', status: 'failed' };
@@ -178,7 +237,8 @@ export function evaluateDailyAlertTrigger(params: {
   }
 
   const aggregateRatio = totalIndexEntries > 0 ? params.result.totalFailed / totalIndexEntries : 0;
-  if (maxDayRatio > DAILY_ALERT_FAILURE_RATIO || aggregateRatio > DAILY_ALERT_FAILURE_RATIO) {
+  const alertRatio = (params.limits ?? DEFAULT_SCHEDULER_LIMITS).alertFailureRatio;
+  if (maxDayRatio > alertRatio || aggregateRatio > alertRatio) {
     return { shouldAlert: true, alertType: 'run_failed', status: 'partial_failure' };
   }
   return null;
@@ -208,16 +268,18 @@ export async function getLastCollectorHistoryTimes(pool: Pool): Promise<Collecto
 }
 
 /**
- * In-memory deduplicator for >26h stale-collector alerts.
+ * In-memory deduplicator for stale-collector alerts (default threshold 26h).
  * Note: intentionally kept in-memory per Phase 10 decision; a container restart
  * clears this state and can emit one extra stale alert if still overdue.
  */
 export class SchedulerStaleTracker {
   private lastAlertedSuccessKey: number | null = null;
   private readonly baselineStartMs: number;
+  private readonly staleAfterMs: number;
 
-  constructor(nowMs: number = Date.now()) {
+  constructor(nowMs: number = Date.now(), limits?: SchedulerLimits) {
     this.baselineStartMs = nowMs;
+    this.staleAfterMs = (limits ?? DEFAULT_SCHEDULER_LIMITS).staleAlertHours * HOUR_MS;
   }
 
   shouldEmitStaleAlert(params: {
@@ -230,7 +292,7 @@ export class SchedulerStaleTracker {
       params.earliestDailyAttemptAt?.getTime() ??
       this.baselineStartMs;
 
-    if (params.nowMs - referenceMs <= STALE_SUCCESS_ALERT_THRESHOLD_MS) {
+    if (params.nowMs - referenceMs <= this.staleAfterMs) {
       return false;
     }
 
@@ -244,13 +306,17 @@ export class SchedulerStaleTracker {
 }
 
 /**
- * Runs one complete scheduler evaluation cycle (3-day daily collection, weekly reconciliation,
- * and >26h stale alerting) under the configured clock and fake/real hooks.
+ * Runs one complete scheduler evaluation cycle (daily collection window, weekly reconciliation,
+ * and stale alerting) under the configured clock and fake/real hooks.
  */
 export async function runSchedulerCycle(
   opts: SchedulerCycleOptions,
-  staleTracker: SchedulerStaleTracker = new SchedulerStaleTracker((opts.nowFn?.() ?? new Date()).getTime()),
+  staleTracker: SchedulerStaleTracker = new SchedulerStaleTracker(
+    (opts.nowFn?.() ?? new Date()).getTime(),
+    opts.limits,
+  ),
 ): Promise<SchedulerCycleSummary> {
+  const limits = resolveLimits(opts.limits);
   const now = opts.nowFn ? opts.nowFn() : new Date();
   const nowIso = now.toISOString();
   const alertsSent: string[] = [];
@@ -261,6 +327,7 @@ export async function runSchedulerCycle(
     lastDailyAttemptAt: history.lastDailyAttemptAt,
     lastDailySuccessAt: history.lastDailySuccessAt,
     dailyHourUtc: opts.dailyHourUtc,
+    limits,
   });
 
   let dailyResult: CollectRunResult | null = null;
@@ -269,8 +336,8 @@ export async function runSchedulerCycle(
 
   if (dailyDecision.run) {
     const yesterday = addUtcDays(utcDayString(now), -1);
-    const threeDaysAgo = addUtcDays(yesterday, -2);
-    const days = enumerateCalendarDays(threeDaysAgo, yesterday);
+    const windowFirstDay = addUtcDays(yesterday, -(limits.dailyWindowDays - 1));
+    const days = enumerateCalendarDays(windowFirstDay, yesterday);
 
     try {
       dailyResult = await collectDays({
@@ -278,6 +345,7 @@ export async function runSchedulerCycle(
         client: opts.client,
         days,
         ...(opts.logWarning ? { logWarning: opts.logWarning } : {}),
+        ...(opts.collectorOptions ? { options: opts.collectorOptions } : {}),
       });
       if (dailyResult.aborted) {
         dailyAborted403 = true;
@@ -299,7 +367,7 @@ export async function runSchedulerCycle(
       }).catch(() => undefined);
     }
 
-    const trigger = evaluateDailyAlertTrigger({ threw: dailyThrew, result: dailyResult });
+    const trigger = evaluateDailyAlertTrigger({ threw: dailyThrew, result: dailyResult, limits });
     if (trigger?.shouldAlert) {
       const totals = (dailyResult?.days ?? []).reduce(
         (acc, d) => {
@@ -323,6 +391,7 @@ export async function runSchedulerCycle(
         },
         logWarning: opts.logWarning,
         testHooks: opts.alertTestHooks,
+        ...(opts.slackTimeoutMs !== undefined ? { timeoutMs: opts.slackTimeoutMs } : {}),
       });
       alertsSent.push(`daily:${trigger.alertType}`);
     }
@@ -332,12 +401,13 @@ export async function runSchedulerCycle(
     now,
     lastWeeklyAttemptAt: history.lastWeeklyAttemptAt,
     weeklyHourUtc: opts.weeklyHourUtc,
+    limits,
   });
 
   let weeklyResult: WeeklyReconcileResult | null = null;
   if (weeklyDecision.run && !dailyAborted403) {
     const windowEnd = addUtcDays(utcDayString(now), -1);
-    const windowStart = addUtcDays(windowEnd, -6);
+    const windowStart = addUtcDays(windowEnd, -(limits.weeklyWindowDays - 1));
     const weeklyIndexUrl = opts.weeklyIndexUrlBuilder
       ? opts.weeklyIndexUrlBuilder(windowEnd)
       : buildQuarterlyFormIndexUrl(windowEnd);
@@ -350,6 +420,7 @@ export async function runSchedulerCycle(
         weeklyIndexUrl,
         windowStart,
         windowEnd,
+        ...(opts.collectorOptions ? { options: opts.collectorOptions } : {}),
       });
     } catch (err) {
       weeklyThrew = true;
@@ -385,6 +456,7 @@ export async function runSchedulerCycle(
         },
         logWarning: opts.logWarning,
         testHooks: opts.alertTestHooks,
+        ...(opts.slackTimeoutMs !== undefined ? { timeoutMs: opts.slackTimeoutMs } : {}),
       });
       alertsSent.push('weekly_reconcile:run_aborted');
     }
@@ -405,12 +477,13 @@ export async function runSchedulerCycle(
         environment: opts.environment,
         alertType: 'stale_collector',
         runType: 'daily',
-        status: 'stale_over_26h',
-        counts: { hoursSinceLastSuccessThreshold: 26 },
+        status: `stale_over_${limits.staleAlertHours}h`,
+        counts: { hoursSinceLastSuccessThreshold: limits.staleAlertHours },
         timestampUtc: nowIso,
       },
       logWarning: opts.logWarning,
       testHooks: opts.alertTestHooks,
+      ...(opts.slackTimeoutMs !== undefined ? { timeoutMs: opts.slackTimeoutMs } : {}),
     });
     alertsSent.push('daily:stale_collector');
   }
@@ -428,8 +501,8 @@ export async function runSchedulerCycle(
 export async function startSchedulerLoop(
   opts: SchedulerCycleOptions & { tickIntervalMs?: number },
 ): Promise<{ stop: () => Promise<void> }> {
-  const tickIntervalMs = opts.tickIntervalMs ?? SCHEDULER_TICK_MS;
-  const staleTracker = new SchedulerStaleTracker((opts.nowFn?.() ?? new Date()).getTime());
+  const tickIntervalMs = opts.tickIntervalMs ?? resolveLimits(opts.limits).tickMs;
+  const staleTracker = new SchedulerStaleTracker((opts.nowFn?.() ?? new Date()).getTime(), opts.limits);
   let stopped = false;
   let runningCycle: Promise<unknown> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;

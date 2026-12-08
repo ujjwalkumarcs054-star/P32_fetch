@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { MockAgent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { AppConfig } from '../src/config.js';
+import { type AppConfig, withDefaults } from '../src/config.js';
 import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
 import { countNewNonFundEvents, storeParsedFormD } from '../src/p32/dedupe.js';
 import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
@@ -116,7 +116,7 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
   beforeAll(async () => {
     db = await createThrowawayTestDb();
 
-    const cfg: AppConfig = {
+    const cfg: AppConfig = withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -138,7 +138,7 @@ describe('Phase 7: P32 Query API, Scopes, CSV Safety, signals_ro & Resumable Bac
       domainMinIntervalMs: 2000,
       robotsCacheTtlMs: 86_400_000,
       metricsToken: generateRawToken(),
-    };
+    });
 
     app = await buildServer({
       config: cfg,

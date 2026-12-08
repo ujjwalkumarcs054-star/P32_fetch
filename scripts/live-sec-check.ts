@@ -5,11 +5,13 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadConfig, loadMigrationConfig } from '../src/config.js';
+import { collectorOptionsFromConfig } from '../src/p32/collector.js';
 import { storeParsedFormD } from '../src/p32/dedupe.js';
 import {
   buildDailyIndexUrl,
   createPgSecRateGate,
   EdgarClient,
+  edgarClientOptionsFromConfig,
   parseDailyFormIndexStrict,
   type DailyIndexEntry,
 } from '../src/p32/edgar-client.js';
@@ -302,7 +304,7 @@ async function main(): Promise<void> {
     const rateGate = createPgSecRateGate(signalsPool);
     edgarClient = new EdgarClient({
       secUserAgent: config.secUserAgent,
-      ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+      ...edgarClientOptionsFromConfig(config),
       maxRetries: 0,
       rateGate,
     });
@@ -422,7 +424,11 @@ async function main(): Promise<void> {
         continue;
       }
 
-      const parsed = parseFormDXml(rawXml);
+      const collectorOptions = collectorOptionsFromConfig(config);
+      const parsed = parseFormDXml(rawXml, {
+        ...(collectorOptions.formDMaxBytes !== undefined ? { maxBytes: collectorOptions.formDMaxBytes } : {}),
+        ...(collectorOptions.vehicleRules ? { vehicleRules: collectorOptions.vehicleRules } : {}),
+      });
       await storeParsedFormD(signalsPool, {
         accessionNo: entry.accessionNo,
         filedDate: entry.dateFiled,

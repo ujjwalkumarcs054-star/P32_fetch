@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import type { Pool, PoolClient } from 'pg';
+import { CONFIG_DEFAULTS, type AppConfig } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import { hasNonOrphanFiling, storeParsedFormD } from './dedupe.js';
 import {
@@ -8,12 +9,36 @@ import {
   type DailyIndexEntry,
   type EdgarClient,
 } from './edgar-client.js';
-import { FormDParseError, parseFormDXml } from './parser.js';
+import { buildVehicleRules, FormDParseError, parseFormDXml, type VehicleRules } from './parser.js';
 
 export const COLLECTOR_ADVISORY_LOCK_ID = 70320002;
-export const WEEKLY_MAX_DELETE_RATIO = 0.05; // Abort if > 5% of in-window filings would be flagged
-export const PERMANENT_FAILURE_MAX_ATTEMPTS = 3;
-export const CONSECUTIVE_403_ABORT_THRESHOLD = 3;
+/** Aliases of the config defaults (single source: src/config.ts). */
+export const WEEKLY_MAX_DELETE_RATIO = CONFIG_DEFAULTS.p32ReconcileMaxDeleteRatio;
+export const PERMANENT_FAILURE_MAX_ATTEMPTS = CONFIG_DEFAULTS.p32PermanentFailureMaxAttempts;
+export const CONSECUTIVE_403_ABORT_THRESHOLD = CONFIG_DEFAULTS.secAbortConsecutive403;
+
+/** Per-run collector settings. Production callers build these from config with collectorOptionsFromConfig. */
+export interface CollectorOptions {
+  permanentFailureMaxAttempts?: number;
+  consecutive403AbortThreshold?: number;
+  maxDeleteRatio?: number;
+  vehicleRules?: VehicleRules;
+  formDMaxBytes?: number;
+}
+
+export function collectorOptionsFromConfig(config: AppConfig): CollectorOptions {
+  return {
+    permanentFailureMaxAttempts: config.p32PermanentFailureMaxAttempts,
+    consecutive403AbortThreshold: config.secAbortConsecutive403,
+    maxDeleteRatio: config.p32ReconcileMaxDeleteRatio,
+    formDMaxBytes: config.formDMaxBytes,
+    vehicleRules: buildVehicleRules({
+      nameKeywords: config.p32VehicleNameKeywords,
+      exemptions: config.p32VehicleExemptions,
+      industryKeywords: config.p32VehicleIndustryKeywords,
+    }),
+  };
+}
 
 export interface DayIndexCount {
   day: string;
@@ -211,7 +236,13 @@ async function getPermanentFailureSet(pool: Pool, accessions: string[]): Promise
 
 async function recordFilingFailureAttempt(
   pool: Pool,
-  params: { accessionNo: string; day: string; lastStatus: string; error: unknown },
+  params: {
+    accessionNo: string;
+    day: string;
+    lastStatus: string;
+    error: unknown;
+    maxAttempts: number;
+  },
 ): Promise<{ attemptCount: number; permanentFailure: boolean }> {
   const safeErr = sanitizeErrorMessage(params.error).slice(0, 500);
   const res = await pool.query<{ attempt_count: number; permanent_failure: boolean }>(
@@ -229,10 +260,10 @@ async function recordFilingFailureAttempt(
     [
       params.accessionNo,
       params.day,
-      1 >= PERMANENT_FAILURE_MAX_ATTEMPTS,
+      1 >= params.maxAttempts,
       params.lastStatus,
       safeErr,
-      PERMANENT_FAILURE_MAX_ATTEMPTS,
+      params.maxAttempts,
     ],
   );
   return {
@@ -374,6 +405,7 @@ async function processSingleFiling(deps: {
   day: string;
   entry: DailyIndexEntry;
   logWarning?: ((msg: string) => void) | undefined;
+  options?: CollectorOptions | undefined;
 }): Promise<{
   status: 'ok' | 'failed' | 'aborted';
   outcome?: 'inserted_new' | 'inserted_amendment' | 'promoted_orphan_root' | 'already_exists';
@@ -383,7 +415,10 @@ async function processSingleFiling(deps: {
 }> {
   try {
     const xmlRes = await deps.client.fetchFormDXml(deps.entry);
-    const parsedForm = parseFormDXml(xmlRes.rawXml);
+    const parsedForm = parseFormDXml(xmlRes.rawXml, {
+      ...(deps.options?.formDMaxBytes !== undefined ? { maxBytes: deps.options.formDMaxBytes } : {}),
+      ...(deps.options?.vehicleRules ? { vehicleRules: deps.options.vehicleRules } : {}),
+    });
 
     if (parsedForm.unknownElements.length > 0 && deps.logWarning) {
       deps.logWarning(
@@ -406,7 +441,8 @@ async function processSingleFiling(deps: {
     const safeMsg = sanitizeErrorMessage(err);
     const failureType = classifyFailureType(err);
     const isRunAbortError =
-      deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
+      deps.client.getConsecutive403Count() >=
+        (deps.options?.consecutive403AbortThreshold ?? CONSECUTIVE_403_ABORT_THRESHOLD) ||
       (err instanceof EdgarClientError &&
         (err.code === 'request_budget_exceeded' ||
           (err.code === 'sec_rate_limited' && /aborting run/i.test(err.message))));
@@ -428,6 +464,7 @@ async function processSingleFiling(deps: {
         day: deps.day,
         lastStatus,
         error: safeMsg,
+        maxAttempts: deps.options?.permanentFailureMaxAttempts ?? PERMANENT_FAILURE_MAX_ATTEMPTS,
       });
       markedPermanent = rec.permanentFailure;
     }
@@ -450,6 +487,7 @@ export async function collectDays(deps: {
   client: EdgarClient;
   days: string[];
   logWarning?: (msg: string) => void;
+  options?: CollectorOptions;
 }): Promise<CollectRunResult> {
   const lockClient = await acquireCollectorSessionLock(deps.pool);
   if (!lockClient) {
@@ -482,7 +520,8 @@ export async function collectDays(deps: {
         const fType = classifyFailureType(err);
         failuresByType[fType] = (failuresByType[fType] ?? 0) + 1;
         const isAbort =
-          deps.client.getConsecutive403Count() >= CONSECUTIVE_403_ABORT_THRESHOLD ||
+          deps.client.getConsecutive403Count() >=
+            (deps.options?.consecutive403AbortThreshold ?? CONSECUTIVE_403_ABORT_THRESHOLD) ||
           (err instanceof EdgarClientError &&
             (err.code === 'request_budget_exceeded' ||
               err.httpStatus === 403 ||
@@ -597,6 +636,7 @@ export async function collectDays(deps: {
           day,
           entry,
           logWarning: deps.logWarning,
+          options: deps.options,
         });
 
         if (res.status === 'aborted') {
@@ -743,7 +783,7 @@ export async function collectDays(deps: {
  * Reconciles stored filings against a rebuilt weekly EDGAR index.
  * Safety guards:
  * - Aborts and marks nothing if index fetch fails, is empty, or is truncated.
- * - Aborts and marks nothing if > 5% of in-window active rows would be flagged.
+ * - Aborts and marks nothing if more than the configured ratio (default 5%) of in-window active rows would be flagged.
  * - Records every run and abort in signals.collector_runs.
  * - Only sets/clears deleted_in_sec_index (never deletes rows).
  */
@@ -754,6 +794,7 @@ export async function reconcileWeeklyIndex(deps: {
   windowStart: string;
   windowEnd: string;
   maxDeleteRatio?: number;
+  options?: CollectorOptions;
 }): Promise<WeeklyReconcileResult> {
   const lockClient = await acquireCollectorSessionLock(deps.pool);
   if (!lockClient) {
@@ -769,7 +810,8 @@ export async function reconcileWeeklyIndex(deps: {
 
   deps.client.resetConsecutive403Count();
   const start = performance.now();
-  const maxDeleteRatio = deps.maxDeleteRatio ?? WEEKLY_MAX_DELETE_RATIO;
+  const maxDeleteRatio =
+    deps.maxDeleteRatio ?? deps.options?.maxDeleteRatio ?? WEEKLY_MAX_DELETE_RATIO;
 
   try {
     let entries: DailyIndexEntry[];
@@ -933,7 +975,11 @@ export interface BackfillRunResult {
   totalFailed: number;
 }
 
-export function enumerateCalendarDays(since: string, until: string): string[] {
+export function enumerateCalendarDays(
+  since: string,
+  until: string,
+  maxDays: number = CONFIG_DEFAULTS.p32BackfillMaxDays,
+): string[] {
   const dateRe = /^\d{4}-\d{2}-\d{2}$/;
   if (!dateRe.test(since) || !dateRe.test(until)) {
     throw new Error('since and until must be YYYY-MM-DD');
@@ -954,8 +1000,8 @@ export function enumerateCalendarDays(since: string, until: string): string[] {
   const out: string[] = [];
   for (let cur = new Date(start); cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
     out.push(cur.toISOString().slice(0, 10));
-    if (out.length > 366) {
-      throw new Error('Backfill window cannot exceed 366 calendar days per invocation');
+    if (out.length > maxDays) {
+      throw new Error(`Backfill window cannot exceed ${maxDays} calendar days per invocation`);
     }
   }
   return out;
@@ -972,6 +1018,7 @@ export async function runBackfill(deps: {
   client: EdgarClient;
   days: string[];
   logWarning?: (msg: string) => void;
+  options?: CollectorOptions;
 }): Promise<BackfillRunResult> {
   const lockClient = await acquireCollectorSessionLock(deps.pool);
   if (!lockClient) {
@@ -1052,6 +1099,7 @@ export async function runBackfill(deps: {
           day,
           entry,
           logWarning: deps.logWarning,
+          options: deps.options,
         });
         if (res.status === 'aborted') {
           failed += 1;

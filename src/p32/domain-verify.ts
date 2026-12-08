@@ -1,93 +1,87 @@
 import dns from 'node:dns/promises';
 import type { Pool } from 'pg';
 import { fetch as undiciFetch, type Dispatcher } from 'undici';
+import { CONFIG_DEFAULTS, type ConfigLimits } from '../config.js';
 import { ROBOTS_BLOCK_REASONS, type RobotsBlockReason } from '../fetch/extract.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 import type { EdgarClient } from './edgar-client.js';
 
-export const TECH_INDUSTRY_GROUPS = [
-  'Other Technology',
-  'Technology',
-  'Computers',
-  'Telecommunications',
-  'Semiconductors',
-  'Electronics',
-  'Biotechnology',
-] as const;
-
-export const CANDIDATE_TLDS = ['.com', '.ai', '.io', '.co'] as const;
-export const DEFAULT_MAX_FETCH_CALLS_PER_RUN = 50;
-export const DEFAULT_MAX_CONSECUTIVE_NETWORK_FAILURES = 10;
-
-export const PARKED_DOMAINS = [
-  'sedoparking.com',
-  'sedo.com',
-  'bodis.com',
-  'hugedomains.com',
-  'dan.com',
-  'afternic.com',
-  'parkingcrew.net',
-  'above.com',
-  'domainmarket.com',
-  'buydomains.com',
-  'undeveloped.com',
-  'brandbucket.com',
-  'squadhelp.com',
-  'atom.com',
-  'godaddy.com',
-  'namecheap.com',
-  'dynadot.com',
-  'sav.com',
-  'domainagents.com',
-  'epik.com',
-  'porkbun.com',
-  'namesilo.com',
-  'efty.com',
-  'domainnamesales.com',
-  'uniregistry.com',
-] as const;
-
-export const FOR_SALE_PARKED_TEXT_PATTERNS = [
-  'domain is for sale',
-  'this domain is for sale',
-  'domain name is for sale',
-  'may be for sale',
-  'buy this domain',
-  'buy now for',
-  'lease to own',
-  'inquire about this domain',
-  'make an offer on this domain',
-  'this domain has expired',
-  'this domain is parked',
-  'domain parked',
-  'parked by',
-  'parked free courtesy',
-  'courtesy of godaddy',
-  'sedo domain parking',
-  'related searches',
-  'get this domain',
-  'account suspended',
-  'welcome to nginx',
-  'apache2 ubuntu default page',
-  'apache2 debian default page',
-  'iis windows server',
-  'default web page',
-] as const;
-
-export const PLACEHOLDER_TEXT_PATTERNS = [
-  'website coming soon',
-  'site coming soon',
-  'coming soon',
-  'launching soon',
-  'page under construction',
-  'under construction',
-  'placeholder page',
-] as const;
-
+/**
+ * The lists and limits below are aliases of the config defaults (single source: src/config.ts, documented in
+ * docs/configuration.md). The functions in this file take the ACTIVE lists from a `rules` argument built from
+ * the loaded config (domainVerifyRulesFromConfig); they fall back to these defaults when none is given.
+ */
+export const TECH_INDUSTRY_GROUPS = CONFIG_DEFAULTS.p32TechIndustryGroups;
+export const CANDIDATE_TLDS = CONFIG_DEFAULTS.p32DomainVerifyTlds;
+export const DEFAULT_MAX_FETCH_CALLS_PER_RUN = CONFIG_DEFAULTS.p32DomainVerifyMaxFetchCalls;
+export const DEFAULT_MAX_CONSECUTIVE_NETWORK_FAILURES =
+  CONFIG_DEFAULTS.p32DomainVerifyMaxConsecutiveNetworkFailures;
+export const PARKED_DOMAINS = CONFIG_DEFAULTS.p32ParkedDomains;
+export const FOR_SALE_PARKED_TEXT_PATTERNS = CONFIG_DEFAULTS.p32ForSalePatterns;
+export const PLACEHOLDER_TEXT_PATTERNS = CONFIG_DEFAULTS.p32PlaceholderPatterns;
 export const PARKED_TEXT_PATTERNS = [
   ...FOR_SALE_PARKED_TEXT_PATTERNS,
   ...PLACEHOLDER_TEXT_PATTERNS,
 ] as const;
+
+/** Active lists for domain verification (a set env list replaces the default list). */
+export interface DomainVerifyRules {
+  tlds: readonly string[];
+  parkedDomains: readonly string[];
+  forSalePatterns: readonly string[];
+  placeholderPatterns: readonly string[];
+  techIndustryGroups: readonly string[];
+}
+
+export const DEFAULT_DOMAIN_VERIFY_RULES: DomainVerifyRules = {
+  tlds: CONFIG_DEFAULTS.p32DomainVerifyTlds,
+  parkedDomains: CONFIG_DEFAULTS.p32ParkedDomains,
+  forSalePatterns: CONFIG_DEFAULTS.p32ForSalePatterns,
+  placeholderPatterns: CONFIG_DEFAULTS.p32PlaceholderPatterns,
+  techIndustryGroups: CONFIG_DEFAULTS.p32TechIndustryGroups,
+};
+
+export function domainVerifyRulesFromConfig(
+  config: Pick<
+    ConfigLimits,
+    | 'p32DomainVerifyTlds'
+    | 'p32ParkedDomains'
+    | 'p32ForSalePatterns'
+    | 'p32PlaceholderPatterns'
+    | 'p32TechIndustryGroups'
+  >,
+): DomainVerifyRules {
+  return {
+    tlds: config.p32DomainVerifyTlds,
+    parkedDomains: config.p32ParkedDomains,
+    forSalePatterns: config.p32ForSalePatterns,
+    placeholderPatterns: config.p32PlaceholderPatterns,
+    techIndustryGroups: config.p32TechIndustryGroups,
+  };
+}
+
+/** Per-run limits for verifyCompanyDomains, from config (CLI flags override them per run). */
+export function domainVerifyLimitsFromConfig(
+  config: Pick<
+    ConfigLimits,
+    | 'p32DomainVerifyLimitIssuers'
+    | 'p32DomainVerifyMaxSecRequests'
+    | 'p32DomainVerifyMaxFetchCalls'
+    | 'p32DomainVerifyMaxConsecutiveNetworkFailures'
+  >,
+): {
+  limitIssuers: number;
+  maxSecRequestsPerRun: number;
+  maxFetchCallsPerRun: number;
+  maxConsecutiveNetworkFailures: number;
+} {
+  return {
+    limitIssuers: config.p32DomainVerifyLimitIssuers,
+    maxSecRequestsPerRun: config.p32DomainVerifyMaxSecRequests,
+    maxFetchCallsPerRun: config.p32DomainVerifyMaxFetchCalls,
+    maxConsecutiveNetworkFailures: config.p32DomainVerifyMaxConsecutiveNetworkFailures,
+  };
+}
 
 const US_STATE_NAMES: Record<string, string> = {
   AL: 'alabama',
@@ -185,6 +179,8 @@ export interface VerifyDomainsOptions {
   maxSecRequestsPerRun?: number;
   maxConsecutiveNetworkFailures?: number;
   limitIssuers?: number;
+  /** Active lists (from config). Defaults to the config default lists. */
+  rules?: DomainVerifyRules;
   testHooks?: DomainVerifyTestHooks;
 }
 
@@ -343,15 +339,18 @@ function containsWholePhrase(haystackNormalized: string, needleNormalized: strin
 }
 
 /**
- * Generates up to 4 candidate domains strictly from the company's normalized name.
- * Never derives domains from any related person's name.
+ * Generates one candidate domain per configured TLD (default: .com .ai .io .co, so up to 4) strictly from
+ * the company's normalized name. Never derives domains from any related person's name.
  */
-export function generateCompanyDomainCandidates(normalizedName: string): string[] {
+export function generateCompanyDomainCandidates(
+  normalizedName: string,
+  rules: Pick<DomainVerifyRules, 'tlds'> = DEFAULT_DOMAIN_VERIFY_RULES,
+): string[] {
   const slug = normalizedName.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (slug.length < 2) {
     return [];
   }
-  return CANDIDATE_TLDS.map((tld) => `${slug}${tld}`);
+  return rules.tlds.map((tld) => `${slug}${tld}`);
 }
 
 export function normalizeDomainFromWebsite(rawWebsite: string | null | undefined): string | null {
@@ -372,11 +371,14 @@ export function normalizeDomainFromWebsite(rawWebsite: string | null | undefined
   }
 }
 
-export function isParkedDomainHost(finalUrl?: string | null): string | null {
+export function isParkedDomainHost(
+  finalUrl?: string | null,
+  rules: Pick<DomainVerifyRules, 'parkedDomains'> = DEFAULT_DOMAIN_VERIFY_RULES,
+): string | null {
   if (!finalUrl) return null;
   try {
     const host = new URL(finalUrl).hostname.toLowerCase().replace(/\.$/, '');
-    for (const parkedHost of PARKED_DOMAINS) {
+    for (const parkedHost of rules.parkedDomains) {
       if (host === parkedHost || host.endsWith(`.${parkedHost}`)) {
         return host;
       }
@@ -391,8 +393,10 @@ export function isParkedOrPlaceholderPage(params: {
   finalUrl?: string | null;
   title?: string | null;
   text?: string | null;
+  rules?: DomainVerifyRules;
 }): { parked: boolean; category: 'for_sale_or_parked' | 'placeholder' | null; reason: string | null } {
-  const matchedParkedHost = isParkedDomainHost(params.finalUrl);
+  const rules = params.rules ?? DEFAULT_DOMAIN_VERIFY_RULES;
+  const matchedParkedHost = isParkedDomainHost(params.finalUrl, rules);
   if (matchedParkedHost) {
     return {
       parked: true,
@@ -410,7 +414,7 @@ export function isParkedOrPlaceholderPage(params: {
     return { parked: true, category: 'for_sale_or_parked', reason: 'empty title and text' };
   }
 
-  for (const pattern of FOR_SALE_PARKED_TEXT_PATTERNS) {
+  for (const pattern of rules.forSalePatterns) {
     if (combinedLower.includes(pattern)) {
       return {
         parked: true,
@@ -420,7 +424,7 @@ export function isParkedOrPlaceholderPage(params: {
     }
   }
 
-  for (const pattern of PLACEHOLDER_TEXT_PATTERNS) {
+  for (const pattern of rules.placeholderPatterns) {
     if (combinedLower.includes(pattern)) {
       return {
         parked: true,
@@ -449,6 +453,7 @@ export function evaluatePageVerification(params: {
   >;
   page: FetchServicePageResult;
   source: 'sec_submissions' | 'name_candidate';
+  rules?: DomainVerifyRules;
 }): {
   confidence: 'none' | 'guess' | 'verified';
   isPlaceholder: boolean;
@@ -477,6 +482,7 @@ export function evaluatePageVerification(params: {
     finalUrl: params.page.finalUrl,
     title: params.page.title,
     text: params.page.text,
+    ...(params.rules ? { rules: params.rules } : {}),
   });
 
   if (parkedCheck.category === 'for_sale_or_parked') {
@@ -733,11 +739,13 @@ export async function verifyCompanyDomains(
   opts: VerifyDomainsOptions,
 ): Promise<VerifyDomainsReport> {
   assertValidBotInfoUrlForDomainVerify(opts.botInfoUrl);
+  const rules = opts.rules ?? DEFAULT_DOMAIN_VERIFY_RULES;
   const maxFetchCallsPerRun = opts.maxFetchCallsPerRun ?? DEFAULT_MAX_FETCH_CALLS_PER_RUN;
-  const maxSecRequestsPerRun = opts.maxSecRequestsPerRun ?? 45;
+  const maxSecRequestsPerRun =
+    opts.maxSecRequestsPerRun ?? CONFIG_DEFAULTS.p32DomainVerifyMaxSecRequests;
   const maxConsecutiveNetworkFailures =
     opts.maxConsecutiveNetworkFailures ?? DEFAULT_MAX_CONSECUTIVE_NETWORK_FAILURES;
-  const limitIssuers = opts.limitIssuers ?? 100;
+  const limitIssuers = opts.limitIssuers ?? CONFIG_DEFAULTS.p32DomainVerifyLimitIssuers;
   const dnsLookup = opts.testHooks?.dnsLookup ?? defaultDnsResolves;
 
   const issuersRes = await opts.pool.query<DomainVerifyIssuer>(
@@ -755,7 +763,7 @@ export async function verifyCompanyDomains(
        AND industry_group = ANY($1::text[])
      ORDER BY filed_date DESC, id DESC
      LIMIT $2`,
-    [[...TECH_INDUSTRY_GROUPS], limitIssuers],
+    [[...rules.techIndustryGroups], limitIssuers],
   );
 
   let secRequestsUsed = 0;
@@ -809,7 +817,7 @@ export async function verifyCompanyDomains(
       consecutiveNetworkFailures = 0;
     }
 
-    const evalRes = evaluatePageVerification({ issuer, page, source });
+    const evalRes = evaluatePageVerification({ issuer, page, source, rules });
     if (outcomeInfo.category === 'robots') {
       robotsBlockedCount += 1;
     } else if (outcomeInfo.category === 'unreachable') {
@@ -883,7 +891,7 @@ export async function verifyCompanyDomains(
 
     // 2. Fallback: up to 4 candidates derived strictly from company normalized_name
     if (!decided && !aborted) {
-      const candidates = generateCompanyDomainCandidates(issuer.normalized_name);
+      const candidates = generateCompanyDomainCandidates(issuer.normalized_name, rules);
       let hitCapDuringCandidates = false;
 
       for (const candidateDomain of candidates) {

@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import type { Pool } from 'pg';
+import { CONFIG_DEFAULTS } from '../config.js';
 import { TECH_INDUSTRY_GROUPS } from './domain-verify.js';
 import { escapeCsvCell } from './routes.js';
 
-export const DEFAULT_PRECISION_SAMPLE_SIZE = 50;
+/** Alias of the config default (P32_PRECISION_SAMPLE_SIZE; single source: src/config.ts). */
+export const DEFAULT_PRECISION_SAMPLE_SIZE = CONFIG_DEFAULTS.p32PrecisionSampleSize;
+/** Validation ceiling for a sample request (fixed; config enforces the same ceiling on the default). */
+const PRECISION_SAMPLE_MAX = 1000;
 
 export const PRECISION_CSV_HEADERS = [
   'accession_no',
@@ -153,18 +157,18 @@ export function normalizeSeed(seed?: string): string {
 }
 
 /**
- * Draws a seeded random sample of up to `limit` (default 50) in-scope technology-group
+ * Draws a seeded random sample of up to `limit` (default from config, 50) in-scope technology-group
  * Form D issuers (including rows with domain_confidence = 'none').
  * Never selects raw_xml or related-person names.
  */
 export async function selectPrecisionSample(
   pool: Pool,
-  opts: { seed?: string; limit?: number } = {},
+  opts: { seed?: string; limit?: number; techGroups?: readonly string[] } = {},
 ): Promise<PrecisionSampleResult> {
   const seed = normalizeSeed(opts.seed);
   const limit = opts.limit ?? DEFAULT_PRECISION_SAMPLE_SIZE;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-    throw new Error('Sample limit must be an integer between 1 and 1000');
+  if (!Number.isInteger(limit) || limit < 1 || limit > PRECISION_SAMPLE_MAX) {
+    throw new Error(`Sample limit must be an integer between 1 and ${PRECISION_SAMPLE_MAX}`);
   }
 
   const res = await pool.query<{
@@ -199,7 +203,7 @@ export async function selectPrecisionSample(
        AND NOT deleted_in_sec_index
        AND industry_group = ANY($1::text[])
      ORDER BY accession_no ASC`,
-    [[...TECH_INDUSTRY_GROUPS]],
+    [[...(opts.techGroups ?? TECH_INDUSTRY_GROUPS)]],
   );
 
   const normalizedRows: PrecisionSampleRow[] = res.rows.map((r) => ({

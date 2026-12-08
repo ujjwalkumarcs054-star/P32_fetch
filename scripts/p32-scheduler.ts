@@ -1,7 +1,12 @@
 import { loadConfig } from '../src/config.js';
-import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
-import { startSchedulerLoop } from '../src/p32/scheduler.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import { collectorOptionsFromConfig } from '../src/p32/collector.js';
+import {
+  createPgSecRateGate,
+  EdgarClient,
+  edgarClientOptionsFromConfig,
+} from '../src/p32/edgar-client.js';
+import { schedulerLimitsFromConfig, startSchedulerLoop } from '../src/p32/scheduler.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 async function main(): Promise<void> {
@@ -21,7 +26,7 @@ async function main(): Promise<void> {
     );
   }
 
-  const fetchPool = createPool(config.databaseUrl);
+  const fetchPool = createPool(config.databaseUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
@@ -34,21 +39,24 @@ async function main(): Promise<void> {
     console.log('Slack alerts disabled (SLACK_ALERT_WEBHOOK_URL unset).');
   }
 
-  const signalsPool = createPool(config.signalsDatabaseUrl);
+  const signalsPool = createPool(config.signalsDatabaseUrl, poolLimitsFromConfig(config));
   const rateGate = createPgSecRateGate(signalsPool);
   const client = new EdgarClient({
     secUserAgent: config.secUserAgent,
     rateGate,
-    ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+    ...edgarClientOptionsFromConfig(config),
   });
 
   const handle = await startSchedulerLoop({
     pool: signalsPool,
     client,
-    dailyHourUtc: config.p32SchedulerDailyHourUtc ?? 6,
-    weeklyHourUtc: config.p32SchedulerWeeklyHourUtc ?? 7,
+    dailyHourUtc: config.p32SchedulerDailyHourUtc,
+    weeklyHourUtc: config.p32SchedulerWeeklyHourUtc,
     environment: config.p32Environment ?? 'dev',
     slackWebhookUrl: config.slackAlertWebhookUrl ?? null,
+    limits: schedulerLimitsFromConfig(config),
+    collectorOptions: collectorOptionsFromConfig(config),
+    slackTimeoutMs: config.slackAlertTimeoutMs,
     logInfo: (msg) => console.log(msg),
     logWarning: (msg) => console.warn(msg),
   });

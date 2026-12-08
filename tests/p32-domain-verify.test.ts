@@ -1,7 +1,7 @@
 import type { AddressInfo } from 'node:net';
 import { MockAgent } from 'undici';
 import { describe, expect, it } from 'vitest';
-import { type AppConfig, loadConfig } from '../src/config.js';
+import { type AppConfig, loadConfig, withDefaults } from '../src/config.js';
 import {
   assertValidBotInfoUrlForDomainVerify,
   DEFAULT_MAX_FETCH_CALLS_PER_RUN,
@@ -183,8 +183,9 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
     expect(secVerified.corroboratingSignals).toEqual(['sec_submissions']);
   });
 
-  it('runs end-to-end through live offline POST /v1/fetch with dedicated p32 static token, obeys robots.txt, enforces 50-call default & manual protection', async () => {
-    expect(DEFAULT_MAX_FETCH_CALLS_PER_RUN).toBe(50);
+  it('runs end-to-end through live offline POST /v1/fetch with dedicated p32 static token, obeys robots.txt, enforces the configured call cap & manual protection', async () => {
+    // Unified domain-verify limits (library and CLI share the config values): 150 fetch calls per run (was 50 in the library).
+    expect(DEFAULT_MAX_FETCH_CALLS_PER_RUN).toBe(150);
     const db = await createThrowawayTestDb();
 
     const secMockAgent = new MockAgent();
@@ -211,7 +212,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       },
     };
 
-    const config: AppConfig = {
+    const config: AppConfig = withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -233,7 +234,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       domainMinIntervalMs: 1,
       robotsCacheTtlMs: 86_400_000,
       metricsToken: generateRawToken(),
-    };
+    });
 
     const allowRobots = 'User-agent: *\nAllow: /\n';
     const disallowRobots = 'User-agent: *\nDisallow: /\n';
@@ -754,7 +755,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       },
     };
 
-    const config: AppConfig = {
+    const config: AppConfig = withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -776,7 +777,7 @@ describe('Phase 8: P32 Domain Verification (Offline Only, Static FETCH + Parked 
       domainMinIntervalMs: 1,
       robotsCacheTtlMs: 86_400_000,
       metricsToken: generateRawToken(),
-    };
+    });
 
     const secPool = secMock.get('https://data.sec.gov');
     const scenarios = [

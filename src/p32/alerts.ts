@@ -1,8 +1,9 @@
 import { fetch as undiciFetch, type Dispatcher } from 'undici';
-import { validateSlackWebhookUrl } from '../config.js';
+import { CONFIG_DEFAULTS, validateSlackWebhookUrl } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 
-export const SLACK_ALERT_TIMEOUT_MS = 5_000;
+/** Alias of the config default (SLACK_ALERT_TIMEOUT_MS; single source: src/config.ts). */
+export const SLACK_ALERT_TIMEOUT_MS = CONFIG_DEFAULTS.slackAlertTimeoutMs;
 
 export type CollectorAlertType = 'run_failed' | 'run_aborted' | 'stale_collector';
 
@@ -39,13 +40,14 @@ export function buildCollectorAlertPayload(payload: CollectorAlertPayload): {
 
 /**
  * Sends an optional internal ops alert to a validated https://hooks.slack.com webhook
- * with a strict 5-second timeout. Failures log a sanitized warning and never fail the run.
+ * with a strict timeout (default 5 s, SLACK_ALERT_TIMEOUT_MS). Failures log a sanitized warning and never fail the run.
  */
 export async function sendSlackAlert(params: {
   webhookUrl: string | null | undefined;
   payload: CollectorAlertPayload;
   logWarning?: ((msg: string) => void) | undefined;
   testHooks?: SlackAlertTestHooks | undefined;
+  timeoutMs?: number | undefined;
 }): Promise<boolean> {
   let validUrl: string | null;
   try {
@@ -60,7 +62,10 @@ export async function sendSlackAlert(params: {
 
   const message = buildCollectorAlertPayload(params.payload);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SLACK_ALERT_TIMEOUT_MS);
+  const timer = setTimeout(
+    () => controller.abort(),
+    params.timeoutMs ?? CONFIG_DEFAULTS.slackAlertTimeoutMs,
+  );
 
   try {
     const res = await undiciFetch(validUrl, {

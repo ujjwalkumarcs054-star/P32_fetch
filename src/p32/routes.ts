@@ -1,12 +1,38 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
 import { FetchServiceError } from '../fetch/extract.js';
+import { CONFIG_DEFAULTS, type ConfigLimits } from '../config.js';
 import type { UsageLimiter } from '../fetch/rate-limit.js';
 import { makeAuthHook, makeScopeHook, type TokenStore } from '../shared/auth.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 
-export const MAX_FUNDING_EVENTS_LIMIT = 100;
-export const MAX_CSV_ROWS = 1000;
+/** Aliases of the config defaults (P32_API_MAX_LIMIT / P32_API_CSV_MAX_ROWS; single source: src/config.ts). */
+export const MAX_FUNDING_EVENTS_LIMIT = CONFIG_DEFAULTS.p32ApiMaxLimit;
+export const MAX_CSV_ROWS = CONFIG_DEFAULTS.p32ApiCsvMaxRows;
+
+/** Query API limits in force for a running server (from config). */
+export interface P32ApiLimits {
+  maxLimit: number;
+  csvMaxRows: number;
+  statusRecentRuns: number;
+  statusRecentFailures: number;
+}
+
+export function p32ApiLimitsFromConfig(
+  config: Pick<
+    ConfigLimits,
+    'p32ApiMaxLimit' | 'p32ApiCsvMaxRows' | 'p32StatusRecentRuns' | 'p32StatusRecentFailures'
+  >,
+): P32ApiLimits {
+  return {
+    maxLimit: config.p32ApiMaxLimit,
+    csvMaxRows: config.p32ApiCsvMaxRows,
+    statusRecentRuns: config.p32StatusRecentRuns,
+    statusRecentFailures: config.p32StatusRecentFailures,
+  };
+}
+
+const DEFAULT_P32_API_LIMITS: P32ApiLimits = p32ApiLimitsFromConfig(CONFIG_DEFAULTS);
 export const P32_FORM_D_DISCLAIMER =
   'Form D is a notice of an exempt offering and is not always a confirmed venture raise; amounts may be indefinite or partly sold.';
 
@@ -105,6 +131,8 @@ export interface P32RouteDeps {
   tokenStore: TokenStore;
   signalsRoPool: Pool | null;
   usageLimiter: UsageLimiter;
+  /** Limits from config (defaults to the config defaults when omitted). */
+  limits?: P32ApiLimits;
 }
 
 class QueryValidationError extends Error {
@@ -262,6 +290,7 @@ export async function registerP32Routes(
   app: FastifyInstance,
   deps: P32RouteDeps,
 ): Promise<void> {
+  const apiLimits = deps.limits ?? DEFAULT_P32_API_LIMITS;
   const requireAuth = makeAuthHook(deps.tokenStore);
   const requireSignalsRead = makeScopeHook('signals:read');
   const requireSignalsOps = makeScopeHook('signals:ops');
@@ -322,19 +351,19 @@ export async function registerP32Routes(
 
         // JSON: default and maximum 100 (a larger limit is a 400). CSV: without limit the export returns up to
         // MAX_CSV_ROWS; a given limit is respected and capped at MAX_CSV_ROWS (larger values are clamped, not rejected).
-        let limit = wantsCsv ? MAX_CSV_ROWS : MAX_FUNDING_EVENTS_LIMIT;
+        let limit = wantsCsv ? apiLimits.csvMaxRows : apiLimits.maxLimit;
         if (qObj['limit'] !== undefined && qObj['limit'] !== '') {
           const parsedLimit = Number.parseInt(String(qObj['limit']), 10);
           if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
             throw new QueryValidationError(
-              `limit must be an integer between 1 and ${wantsCsv ? MAX_CSV_ROWS : MAX_FUNDING_EVENTS_LIMIT}`,
+              `limit must be an integer between 1 and ${wantsCsv ? apiLimits.csvMaxRows : apiLimits.maxLimit}`,
             );
           }
           if (wantsCsv) {
-            limit = Math.min(parsedLimit, MAX_CSV_ROWS);
-          } else if (parsedLimit > MAX_FUNDING_EVENTS_LIMIT) {
+            limit = Math.min(parsedLimit, apiLimits.csvMaxRows);
+          } else if (parsedLimit > apiLimits.maxLimit) {
             throw new QueryValidationError(
-              `limit must be an integer between 1 and ${MAX_FUNDING_EVENTS_LIMIT}`,
+              `limit must be an integer between 1 and ${apiLimits.maxLimit}`,
             );
           } else {
             limit = parsedLimit;
@@ -525,7 +554,7 @@ export async function registerP32Routes(
              AND NOT orphan_amendment
            ORDER BY filed_date DESC, id DESC
            LIMIT $2`,
-          [cikPadded, MAX_FUNDING_EVENTS_LIMIT],
+          [cikPadded, apiLimits.maxLimit],
         );
 
         return reply.code(200).send({
@@ -571,7 +600,8 @@ export async function registerP32Routes(
                   fetched, parsed, failed, duration_ms, error_summary, ran_at
            FROM "signals".collector_status_v
            ORDER BY ran_at DESC, id DESC
-           LIMIT 30`,
+           LIMIT $1`,
+          [apiLimits.statusRecentRuns],
         );
 
         const runs = runsRes.rows.map((r) => ({
@@ -593,7 +623,8 @@ export async function registerP32Routes(
           `SELECT accession_no, day::text AS day, attempt_count, last_status, last_error, last_failed_at
            FROM "signals".collector_permanent_failures_v
            ORDER BY last_failed_at DESC
-           LIMIT 20`,
+           LIMIT $1`,
+          [apiLimits.statusRecentFailures],
         );
 
         const permanentFailures = permListRes.rows.map((r) => ({

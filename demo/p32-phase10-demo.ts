@@ -1,5 +1,5 @@
 import { MockAgent } from 'undici';
-import type { AppConfig } from '../src/config.js';
+import { type AppConfig, withDefaults } from '../src/config.js';
 import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
 import { runSchedulerCycle, SchedulerStaleTracker } from '../src/p32/scheduler.js';
 import { buildServer } from '../src/server.js';
@@ -68,7 +68,7 @@ async function main(): Promise<void> {
     },
   };
 
-  const config: AppConfig = {
+  const config: AppConfig = withDefaults({
     port: 0,
     host: '127.0.0.1',
     logLevel: 'silent',
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
     p32SchedulerWeeklyHourUtc: 7,
     p32Environment: 'demo',
     slackAlertWebhookUrl: 'https://hooks.slack.com/services/T000/B000/DEMO_FAKE_WEBHOOK',
-  };
+  });
 
   const app = await buildServer({
     config,

@@ -1,5 +1,5 @@
 import { MockAgent } from 'undici';
-import type { AppConfig } from '../src/config.js';
+import { type AppConfig, withDefaults } from '../src/config.js';
 import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
 import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
 import { buildServer } from '../src/server.js';
@@ -128,7 +128,7 @@ async function main(): Promise<void> {
       },
     };
 
-    const config: AppConfig = {
+    const config: AppConfig = withDefaults({
       port: 0,
       host: '127.0.0.1',
       logLevel: 'silent',
@@ -150,7 +150,7 @@ async function main(): Promise<void> {
       domainMinIntervalMs: 2000,
       robotsCacheTtlMs: 86_400_000,
       metricsToken: generateRawToken(),
-    };
+    });
 
     const app = await buildServer({
       config,

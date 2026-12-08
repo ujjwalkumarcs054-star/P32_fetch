@@ -3,10 +3,16 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import {
   assertValidBotInfoUrlForDomainVerify,
+  domainVerifyLimitsFromConfig,
+  domainVerifyRulesFromConfig,
   verifyCompanyDomains,
 } from '../src/p32/domain-verify.js';
-import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import {
+  createPgSecRateGate,
+  EdgarClient,
+  edgarClientOptionsFromConfig,
+} from '../src/p32/edgar-client.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 function replaceDbHostForHostRunner(rawUrl: string): string {
@@ -38,23 +44,32 @@ async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       'fetch-url': { type: 'string', default: 'http://127.0.0.1:3000' },
-      limit: { type: 'string', default: '45' },
-      'max-sec-requests': { type: 'string', default: '45' },
-      'max-fetch-calls': { type: 'string', default: '150' },
+      // Limits default to config (P32_DOMAIN_VERIFY_*); these flags override them for this run only.
+      limit: { type: 'string' },
+      'max-sec-requests': { type: 'string' },
+      'max-fetch-calls': { type: 'string' },
       'token-stdin': { type: 'boolean', default: false },
     },
   });
 
-  const limitIssuers = parsePositiveInt(values.limit, '--limit');
-  const maxSecRequestsPerRun = parsePositiveInt(values['max-sec-requests'], '--max-sec-requests');
-  const maxFetchCallsPerRun = parsePositiveInt(values['max-fetch-calls'], '--max-fetch-calls');
+  const config = loadConfig();
+  const configLimits = domainVerifyLimitsFromConfig(config);
+  const limitIssuers =
+    values.limit !== undefined ? parsePositiveInt(values.limit, '--limit') : configLimits.limitIssuers;
+  const maxSecRequestsPerRun =
+    values['max-sec-requests'] !== undefined
+      ? parsePositiveInt(values['max-sec-requests'], '--max-sec-requests')
+      : configLimits.maxSecRequestsPerRun;
+  const maxFetchCallsPerRun =
+    values['max-fetch-calls'] !== undefined
+      ? parsePositiveInt(values['max-fetch-calls'], '--max-fetch-calls')
+      : configLimits.maxFetchCallsPerRun;
   const fetchBaseUrl = values['fetch-url'].trim().replace(/\/+$/, '');
 
   if (!values['token-stdin']) {
     throw new Error('Pass the p32 static fetch token via stdin with --token-stdin');
   }
 
-  const config = loadConfig();
   assertValidBotInfoUrlForDomainVerify(config.botInfoUrl);
   if (!config.secUserAgent || config.secUserAgent.toLowerCase().includes('example.com')) {
     throw new Error('SEC_USER_AGENT in .env must be set with a real contact email (not example.com)');
@@ -71,18 +86,18 @@ async function main(): Promise<void> {
   const fetchDbUrl = replaceDbHostForHostRunner(config.databaseUrl);
   const signalsDbUrl = replaceDbHostForHostRunner(config.signalsDatabaseUrl);
 
-  const fetchPool = createPool(fetchDbUrl);
+  const fetchPool = createPool(fetchDbUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(signalsDbUrl);
+  const signalsPool = createPool(signalsDbUrl, poolLimitsFromConfig(config));
   const edgarClient = new EdgarClient({
     secUserAgent: config.secUserAgent,
     rateGate: createPgSecRateGate(signalsPool),
-    ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+    ...edgarClientOptionsFromConfig(config),
     maxRetries: 0,
     maxTotalRequests: maxSecRequestsPerRun,
     abortOnAny403: true,
@@ -99,6 +114,8 @@ async function main(): Promise<void> {
       limitIssuers,
       maxSecRequestsPerRun,
       maxFetchCallsPerRun,
+      maxConsecutiveNetworkFailures: configLimits.maxConsecutiveNetworkFailures,
+      rules: domainVerifyRulesFromConfig(config),
     });
 
     console.log(

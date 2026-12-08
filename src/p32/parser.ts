@@ -1,7 +1,9 @@
 import { XMLParser } from 'fast-xml-parser';
+import { CONFIG_DEFAULTS } from '../config.js';
 import { sanitizeErrorMessage } from '../shared/sanitize.js';
 
-export const FORM_D_XML_MAX_BYTES = 10 * 1024 * 1024; // 10 MB safety cap for Form D XML payloads
+/** Alias of the config default (P32_FORM_D_MAX_BYTES; single source: src/config.ts). */
+export const FORM_D_XML_MAX_BYTES = CONFIG_DEFAULTS.formDMaxBytes;
 
 export class FormDParseError extends Error {
   constructor(
@@ -92,11 +94,46 @@ const KNOWN_OFFERING_KEYS = new Set([
   'signatureBlock',
 ]);
 
-const VEHICLE_KEYWORDS_RE =
-  /\b(fund|funds|lp|l\.p\.|llp|partners|partnership|capital|trust|holdings|ventures|venture|series|real\s+estate|properties|property|realty|investment|investments|investors|equity|feeder|spv|offshore|associates|management)\b/i;
+/**
+ * Investment-vehicle rules. The regexes are built IN CODE from escaped keyword lists (never from a raw
+ * regex in env/config), so a configured list cannot introduce ReDoS or change the match shape.
+ */
+export interface VehicleRules {
+  nameRegex: RegExp;
+  exemptions: ReadonlySet<string>;
+  industryRegex: RegExp;
+}
 
-const VEHICLE_EXEMPTIONS = new Set(['3c', '3c.1', '3c.7']);
-const REIT_INDUSTRY_RE = /\breits?\b/i;
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function keywordAlternation(keywords: readonly string[]): string {
+  const parts = keywords
+    .map((k) => k.trim())
+    .filter((k) => k !== '')
+    .map((k) => escapeRegexLiteral(k).replace(/\s+/g, '\\s+'));
+  // An empty list must match nothing.
+  return parts.length > 0 ? parts.join('|') : '(?!)';
+}
+
+export function buildVehicleRules(lists: {
+  nameKeywords: readonly string[];
+  exemptions: readonly string[];
+  industryKeywords: readonly string[];
+}): VehicleRules {
+  return {
+    nameRegex: new RegExp(`\\b(${keywordAlternation(lists.nameKeywords)})\\b`, 'i'),
+    exemptions: new Set(lists.exemptions.map((e) => e.trim().toLowerCase())),
+    industryRegex: new RegExp(`\\b(${keywordAlternation(lists.industryKeywords)})\\b`, 'i'),
+  };
+}
+
+export const DEFAULT_VEHICLE_RULES: VehicleRules = buildVehicleRules({
+  nameKeywords: CONFIG_DEFAULTS.p32VehicleNameKeywords,
+  exemptions: CONFIG_DEFAULTS.p32VehicleExemptions,
+  industryKeywords: CONFIG_DEFAULTS.p32VehicleIndustryKeywords,
+});
 
 const DTD_OR_ENTITY_RE = /<!\s*(DOCTYPE|ENTITY)\b/i;
 
@@ -162,17 +199,22 @@ export function normalizeCompanyName(name: string): string {
 
 export function looksLikeInvestmentVehicle(
   companyName: string,
-  opts?: { exemptions?: readonly string[]; industryGroup?: string | null },
+  opts?: {
+    exemptions?: readonly string[];
+    industryGroup?: string | null;
+    vehicleRules?: VehicleRules;
+  },
 ): boolean {
-  if (VEHICLE_KEYWORDS_RE.test(companyName)) {
+  const rules = opts?.vehicleRules ?? DEFAULT_VEHICLE_RULES;
+  if (rules.nameRegex.test(companyName)) {
     return true;
   }
-  if (opts?.industryGroup && REIT_INDUSTRY_RE.test(opts.industryGroup)) {
+  if (opts?.industryGroup && rules.industryRegex.test(opts.industryGroup)) {
     return true;
   }
   if (opts?.exemptions) {
     for (const ex of opts.exemptions) {
-      if (VEHICLE_EXEMPTIONS.has(ex.trim().toLowerCase())) {
+      if (rules.exemptions.has(ex.trim().toLowerCase())) {
         return true;
       }
     }
@@ -223,9 +265,9 @@ function collectUnknownKeys(
  */
 export function parseFormDXml(
   rawXml: string,
-  opts?: { maxBytes?: number },
+  opts?: { maxBytes?: number; vehicleRules?: VehicleRules },
 ): ParsedFormD {
-  const maxBytes = opts?.maxBytes ?? FORM_D_XML_MAX_BYTES;
+  const maxBytes = opts?.maxBytes ?? CONFIG_DEFAULTS.formDMaxBytes;
   const byteLength = Buffer.byteLength(rawXml, 'utf8');
   if (byteLength > maxBytes) {
     throw new FormDParseError(
@@ -370,7 +412,11 @@ export function parseFormDXml(
     hqStateOrCountry: asString(issuerAddr?.['stateOrCountry']),
     industryGroup,
     isFund,
-    looksLikeVehicle: looksLikeInvestmentVehicle(companyName, { exemptions, industryGroup }),
+    looksLikeVehicle: looksLikeInvestmentVehicle(companyName, {
+      exemptions,
+      industryGroup,
+      ...(opts?.vehicleRules ? { vehicleRules: opts.vehicleRules } : {}),
+    }),
     revenueRange,
     exemptions,
     dateFirstSale,

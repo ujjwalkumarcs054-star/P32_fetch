@@ -1,26 +1,15 @@
 import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { loadConfig } from '../src/config.js';
-import { collectDays } from '../src/p32/collector.js';
+import { collectDays, collectorOptionsFromConfig } from '../src/p32/collector.js';
 import {
   buildDailyIndexUrl,
   createPgSecRateGate,
   EdgarClient,
+  edgarClientOptionsFromConfig,
 } from '../src/p32/edgar-client.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
-
-const DEFAULT_MAX_REQUESTS = 350;
-
-const DOMAIN_VERIFY_TECH_GROUPS = [
-  'Other Technology',
-  'Technology',
-  'Computers',
-  'Telecommunications',
-  'Semiconductors',
-  'Electronics',
-  'Biotechnology',
-];
 
 function replaceDbHostForHostRunner(rawUrl: string): string {
   const parsed = new URL(rawUrl);
@@ -39,9 +28,12 @@ function isValidCalendarDay(day: string): boolean {
   return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === day;
 }
 
-function parseCliArgs(argv: string[]): { days: string[]; maxRequests: number } {
+function parseCliArgs(
+  argv: string[],
+  defaultMaxRequests: number,
+): { days: string[]; maxRequests: number } {
   const days: string[] = [];
-  let maxRequests = DEFAULT_MAX_REQUESTS;
+  let maxRequests = defaultMaxRequests;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -109,9 +101,9 @@ function parseCliArgs(argv: string[]): { days: string[]; maxRequests: number } {
 }
 
 async function main(): Promise<void> {
-  const { days, maxRequests } = parseCliArgs(process.argv.slice(2));
-
+  // The request budget defaults to P32_COLLECT_DEFAULT_MAX_REQUESTS; --max-requests overrides it per run.
   const config = loadConfig();
+  const { days, maxRequests } = parseCliArgs(process.argv.slice(2), config.p32CollectDefaultMaxRequests);
   if (!config.secUserAgent || config.secUserAgent.toLowerCase().includes('example.com')) {
     throw new Error('SEC_USER_AGENT in .env must be set with a real contact email (not example.com)');
   }
@@ -122,18 +114,18 @@ async function main(): Promise<void> {
   const fetchDbUrl = replaceDbHostForHostRunner(config.databaseUrl);
   const signalsDbUrl = replaceDbHostForHostRunner(config.signalsDatabaseUrl);
 
-  const fetchPool = createPool(fetchDbUrl);
+  const fetchPool = createPool(fetchDbUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(signalsDbUrl);
+  const signalsPool = createPool(signalsDbUrl, poolLimitsFromConfig(config));
   const client = new EdgarClient({
     secUserAgent: config.secUserAgent,
     rateGate: createPgSecRateGate(signalsPool),
-    ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+    ...edgarClientOptionsFromConfig(config),
     maxRetries: 0,
     maxTotalRequests: maxRequests,
     abortOnAny403: true,
@@ -154,6 +146,7 @@ async function main(): Promise<void> {
         client,
         days: [day],
         logWarning: (w) => warnings.push(w),
+        options: collectorOptionsFromConfig(config),
       });
 
       const dayDurationMs = Math.round(performance.now() - dayStartedMs);
@@ -190,7 +183,7 @@ async function main(): Promise<void> {
            )::bigint::text AS domain_verify_pool_day
          FROM "signals".funding_events
          WHERE index_day = $1::date`,
-        [day, DOMAIN_VERIFY_TECH_GROUPS],
+        [day, [...config.p32TechIndustryGroups]],
       );
 
       perDay.push({

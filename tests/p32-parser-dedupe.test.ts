@@ -9,7 +9,8 @@ import {
   buildChildProcessEnv,
   loadConfig,
   loadMigrationConfig,
-  SEC_HARD_MAX_RPS,
+  SEC_DEFAULT_RPS,
+  SEC_RATE_CEILING_RPS,
 } from '../src/config.js';
 import {
   buildDailyIndexUrl,
@@ -23,7 +24,9 @@ import {
 } from '../src/p32/edgar-client.js';
 import {
   FORM_D_XML_MAX_BYTES,
+  buildVehicleRules,
   FormDParseError,
+  looksLikeInvestmentVehicle,
   parseFormDXml,
 } from '../src/p32/parser.js';
 import { LATEST_SCHEMA_MIGRATION, verifyLatestMigration } from '../src/shared/db.js';
@@ -143,18 +146,33 @@ const SYNTHETIC_FORM_DA_XML = `<?xml version="1.0"?>
 </edgarSubmission>`;
 
 describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schema (Offline)', () => {
-  it('reads SEC_USER_AGENT from config and hard-caps SEC_MAX_RPS at 3 even if config asks for 10', () => {
+  it('reads SEC_USER_AGENT from config; SEC_MAX_RPS defaults to 3, accepts up to the 10 req/s ceiling and rejects anything above or invalid', () => {
     const baseEnv = {
       DATABASE_URL: 'postgres://fetch_app:pw@127.0.0.1:5432/fetch_service',
       SEC_USER_AGENT: 'NamekartResearch/1.0 (ops@example.com)',
     };
 
+    expect(SEC_DEFAULT_RPS).toBe(3);
+    expect(SEC_RATE_CEILING_RPS).toBe(10);
+    expect(loadConfig(baseEnv).secMaxRps).toBe(3);
+
     const raised = loadConfig({ ...baseEnv, SEC_MAX_RPS: '10' });
-    expect(raised.secMaxRps).toBe(SEC_HARD_MAX_RPS);
-    expect(raised.secMaxRps).toBe(3);
+    expect(raised.secMaxRps).toBe(10);
 
     const lowered = loadConfig({ ...baseEnv, SEC_MAX_RPS: '1.5' });
     expect(lowered.secMaxRps).toBe(1.5);
+
+    // Above the ceiling or not a number: startup fails, naming the variable but never echoing the value.
+    for (const bad of ['11', '10.5', 'abc', '0', '-1']) {
+      let message = '';
+      try {
+        loadConfig({ ...baseEnv, SEC_MAX_RPS: bad });
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      expect(message).toContain('SEC_MAX_RPS');
+      expect(message).not.toContain(bad === '0' ? 'never-matches' : ` ${bad}`);
+    }
 
     const mockAgent = new MockAgent();
     mockAgent.disableNetConnect();
@@ -164,7 +182,22 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       maxRps: 10,
       testHooks: { createDispatcher: () => mockAgent },
     });
-    expect(client.effectiveMaxRps).toBe(3);
+    expect(client.effectiveMaxRps).toBe(10);
+
+    // The client itself caps at the ceiling, whatever the caller asks for.
+    const overAsk = new EdgarClient({
+      secUserAgent: raised.secUserAgent,
+      rateGate: createMemoryTestRateGate(),
+      maxRps: 50,
+      testHooks: { createDispatcher: () => mockAgent },
+    });
+    expect(overAsk.effectiveMaxRps).toBe(SEC_RATE_CEILING_RPS);
+    const defaultRate = new EdgarClient({
+      secUserAgent: raised.secUserAgent,
+      rateGate: createMemoryTestRateGate(),
+      testHooks: { createDispatcher: () => mockAgent },
+    });
+    expect(defaultRate.effectiveMaxRps).toBe(3);
   });
 
   it('requires Postgres rateGate for live network EdgarClient and forbids server/routes from importing edgar-client', async () => {
@@ -230,7 +263,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     );
   });
 
-  it('enforces <= 3 req/s rate limit in single-process bucket even when initialized with 10 req/s', async () => {
+  it('enforces the default 3 req/s (334 ms) and the configured rate up to the 10 req/s ceiling in the single-process bucket', async () => {
     let fakeNow = 10_000;
     const sleepCalls: number[] = [];
 
@@ -248,7 +281,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
           fakeNow += ms;
         },
       }),
-      maxRps: 10, // should stay hard-capped at 3 req/s (334 ms interval)
+      // No maxRps given: the default rate is 3 req/s (334 ms interval).
       testHooks: {
         createDispatcher: () => mockAgent,
         sleepFn: async (ms: number) => {
@@ -263,10 +296,77 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
     );
     const elapsedMs = fakeNow - startNow;
 
-    // 7 requests at <= 3 req/s means >= 6 intervals * 334 ms = 2004 ms
+    // 7 requests at 3 req/s means >= 6 intervals * 334 ms = 2004 ms
     expect(elapsedMs).toBeGreaterThanOrEqual(2000);
     expect(sleepCalls.length).toBe(6);
     await mockAgent.close();
+
+    // At the 10 req/s ceiling the interval is 100 ms: 7 requests take >= 6 * 100 ms and well under the 3 req/s time.
+    let fastNow = 10_000;
+    const fastSleeps: number[] = [];
+    const fastAgent = new MockAgent();
+    fastAgent.disableNetConnect();
+    fastAgent
+      .get('https://www.sec.gov')
+      .intercept({ path: '/Archives/edgar/daily-index/2026/QTR4/form.20261110.idx', method: 'GET' })
+      .reply(404, '')
+      .times(7);
+    const fastClient = new EdgarClient({
+      secUserAgent: 'NamekartResearch/1.0 (sec-ops@example.com)',
+      rateGate: createMemoryTestRateGate({
+        nowMs: () => fastNow,
+        sleepFn: async (ms: number) => {
+          fastSleeps.push(ms);
+          fastNow += ms;
+        },
+      }),
+      maxRps: 10,
+      testHooks: {
+        createDispatcher: () => fastAgent,
+        sleepFn: async (ms: number) => {
+          fastNow += ms;
+        },
+      },
+    });
+    const fastStart = fastNow;
+    await Promise.all(Array.from({ length: 7 }, () => fastClient.fetchDailyIndex('2026-11-10')));
+    expect(fastNow - fastStart).toBeGreaterThanOrEqual(600);
+    expect(fastNow - fastStart).toBeLessThan(1000);
+    expect(fastSleeps.length).toBe(6);
+    await fastAgent.close();
+  });
+
+  it('builds vehicle rules in code from escaped keyword lists: defaults match the old behaviour, a set list replaces them, metacharacters are literal', () => {
+    // Defaults (unchanged behaviour)
+    expect(looksLikeInvestmentVehicle('Acme Growth Fund LP')).toBe(true);
+    expect(looksLikeInvestmentVehicle('Acme Real   Estate Co')).toBe(true);
+    expect(looksLikeInvestmentVehicle('Acme Robotics Inc')).toBe(false);
+    expect(looksLikeInvestmentVehicle('Acme Robotics Inc', { exemptions: ['3C.7'] })).toBe(true);
+    expect(looksLikeInvestmentVehicle('Acme Robotics Inc', { industryGroup: 'REITS and Finance' })).toBe(true);
+
+    // A configured list REPLACES the default list.
+    const custom = buildVehicleRules({
+      nameKeywords: ['sidecar'],
+      exemptions: ['9z'],
+      industryKeywords: ['land trust'],
+    });
+    expect(looksLikeInvestmentVehicle('Acme Growth Fund LP', { vehicleRules: custom })).toBe(false);
+    expect(looksLikeInvestmentVehicle('Acme Sidecar Inc', { vehicleRules: custom })).toBe(true);
+    expect(looksLikeInvestmentVehicle('Acme Robotics Inc', { exemptions: ['3C.7'], vehicleRules: custom })).toBe(false);
+    expect(looksLikeInvestmentVehicle('Acme Robotics Inc', { exemptions: ['9Z'], vehicleRules: custom })).toBe(true);
+    expect(
+      looksLikeInvestmentVehicle('Acme Robotics Inc', { industryGroup: 'Big  Land Trust', vehicleRules: custom }),
+    ).toBe(true);
+
+    // Regex metacharacters in a keyword are literal (no injection, no ReDoS shape change).
+    const meta = buildVehicleRules({ nameKeywords: ['a.b', '(x+)+'], exemptions: [], industryKeywords: [] });
+    expect(meta.nameRegex.test('see a.b here')).toBe(true);
+    expect(meta.nameRegex.test('see aXb here')).toBe(false);
+    expect(meta.nameRegex.test('xxxxxxxxxxxxxxxxxxxxxxxxxxxxx!')).toBe(false);
+
+    // The parser takes the rules too.
+    const parsed = parseFormDXml(SYNTHETIC_FORM_D_XML, { vehicleRules: custom });
+    expect(parsed.looksLikeVehicle).toBe(false);
   });
 
   it('parses synthetic EDGAR daily index retaining D and D/A only and skips 404 weekends', async () => {

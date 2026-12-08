@@ -1,8 +1,16 @@
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
-import { enumerateCalendarDays, runBackfill } from '../src/p32/collector.js';
-import { createPgSecRateGate, EdgarClient } from '../src/p32/edgar-client.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import {
+  collectorOptionsFromConfig,
+  enumerateCalendarDays,
+  runBackfill,
+} from '../src/p32/collector.js';
+import {
+  createPgSecRateGate,
+  EdgarClient,
+  edgarClientOptionsFromConfig,
+} from '../src/p32/edgar-client.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 function yesterdayUtc(): string {
@@ -24,21 +32,21 @@ async function main(): Promise<void> {
     throw new Error('SIGNALS_DATABASE_URL environment variable is required for P32 backfill');
   }
 
-  const days = enumerateCalendarDays(values.since, values.until);
+  const days = enumerateCalendarDays(values.since, values.until, config.p32BackfillMaxDays);
 
-  const fetchPool = createPool(config.databaseUrl);
+  const fetchPool = createPool(config.databaseUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(config.signalsDatabaseUrl);
+  const signalsPool = createPool(config.signalsDatabaseUrl, poolLimitsFromConfig(config));
   const rateGate = createPgSecRateGate(signalsPool);
   const client = new EdgarClient({
     secUserAgent: config.secUserAgent,
     rateGate,
-    ...(config.secMaxRps !== undefined ? { maxRps: config.secMaxRps } : {}),
+    ...edgarClientOptionsFromConfig(config),
   });
 
   try {
@@ -47,6 +55,7 @@ async function main(): Promise<void> {
       client,
       days,
       logWarning: (msg) => console.warn(msg),
+      options: collectorOptionsFromConfig(config),
     });
 
     if (result.exitedDueToLock) {

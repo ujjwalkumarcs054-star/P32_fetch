@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../src/config.js';
 import { resetPermanentFailures } from '../src/p32/collector.js';
-import { createPool, verifyLatestMigration } from '../src/shared/db.js';
+import { createPool, poolLimitsFromConfig, verifyLatestMigration } from '../src/shared/db.js';
 import { sanitizeErrorMessage } from '../src/shared/sanitize.js';
 
 async function main(): Promise<void> {
@@ -17,14 +17,14 @@ async function main(): Promise<void> {
     throw new Error('SIGNALS_DATABASE_URL (signals_app) environment variable is required');
   }
 
-  const fetchPool = createPool(config.databaseUrl);
+  const fetchPool = createPool(config.databaseUrl, poolLimitsFromConfig(config));
   try {
     await verifyLatestMigration(fetchPool);
   } finally {
     await fetchPool.end();
   }
 
-  const signalsPool = createPool(config.signalsDatabaseUrl);
+  const signalsPool = createPool(config.signalsDatabaseUrl, poolLimitsFromConfig(config));
   try {
     const res = await resetPermanentFailures(signalsPool, {
       ...(values.accession ? { accessionNo: values.accession } : {}),

@@ -124,13 +124,13 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       const clientA = new EdgarClient({
         secUserAgent: 'NamekartGateTest/1.0 (gate@example.invalid)',
         rateGate: createPgSecRateGate(poolA),
-        maxRps: 10, // config asks for 10; hard cap holds combined rate <= 3 req/s
+        maxRps: 3, // default SEC rate (the ceiling is 10); this test checks the combined rate across two clients
         testHooks: { createDispatcher: () => mockAgent },
       });
       const clientB = new EdgarClient({
         secUserAgent: 'NamekartGateTest/1.0 (gate@example.invalid)',
         rateGate: createPgSecRateGate(poolB),
-        maxRps: 10,
+        maxRps: 3,
         testHooks: { createDispatcher: () => mockAgent },
       });
 
@@ -145,7 +145,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       ]);
       const elapsedMs = performance.now() - t0;
 
-      // 6 combined requests at hard cap <= 3 req/s requires >= 5 * 334ms = 1670ms (allow minor timer jitter >= 1500ms)
+      // 6 combined requests at 3 req/s requires >= 5 * 334ms = 1670ms (allow minor timer jitter >= 1500ms)
       expect(elapsedMs).toBeGreaterThanOrEqual(1500);
 
       // Shared 403/429 pause test: client A gets 429, triggering pauseUntil which delays client B

@@ -9,6 +9,7 @@ import {
   buildChildProcessEnv,
   loadConfig,
   validateSlackWebhookUrl,
+  withDefaults,
 } from '../src/config.js';
 import { sendSlackAlert } from '../src/p32/alerts.js';
 import {
@@ -68,7 +69,7 @@ function makeXml(cik: string, companyName: string): string {
 }
 
 function buildConfig(overrides: Partial<AppConfig> = {}): AppConfig {
-  return {
+  return withDefaults({
     port: 0,
     host: '127.0.0.1',
     logLevel: 'silent',
@@ -97,7 +98,7 @@ function buildConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     p32Environment: 'test-env',
     slackAlertWebhookUrl: null,
     ...overrides,
-  };
+  });
 }
 
 describe('Phase 10: Scheduled Collector, 403 Abort, Permanent Failures, /metrics & Ops Alerts (Offline)', { timeout: 90_000 }, () => {
