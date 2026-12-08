@@ -109,8 +109,12 @@ from `src/config.ts` and the compose files, so the owner can diff them against i
   `SIGNALS_DB_USER`, `SIGNALS_DB_PASSWORD`, `SIGNALS_RO_DB_USER`, `SIGNALS_RO_DB_PASSWORD`, `POSTGRES_DB`.
 - **Compose only:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and (dev override) `POSTGRES_PORT`.
 - **Host tests and demos (`loadTestDbUrls()`):** `MIGRATION_DATABASE_URL`, `SIGNALS_DATABASE_URL`, `SIGNALS_RO_DATABASE_URL`, `DATABASE_URL`.
-- Not passed through by `docker-compose.yml` to `app`, so they cannot be set from `.env` in compose: `FETCH_RENDER_TIMEOUT_MS` and the
-  `BROWSER_*` variables (their defaults apply).
+- **Update (config-all):** the list above is the old minimum. Every threshold and limit is now an environment variable read in
+  `src/config.ts`; the full list with defaults, bounds and the service that receives each one is [configuration.md](configuration.md).
+  Compose passes all of them through blank (`VAR: ${VAR:-}`), including `FETCH_RENDER_TIMEOUT_MS` and the `BROWSER_*` variables that
+  were not passed before, and there is a new one-shot `retention` service. `tests/config-guards.test.ts` fails if a variable read by
+  `config.ts` is missing from `configuration.md` or from compose. `.env.example` is still not read by me; the block to add is in the
+  pull request notes.
 
 Rules while reviewing: no live requests to sec.gov or any company website, no `docker compose down -v` or volume deletion, the
 scheduler (`P32_SCHEDULER_ENABLED`) stays off, and `.env` is never opened or printed (it holds the secrets; `.env.example` holds

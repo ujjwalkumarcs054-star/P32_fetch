@@ -80,7 +80,7 @@ Needs a token with `signals:read` (events) or `signals:ops` (status).
   chain's latest values (amounts, issuer fields), the root's domain fields, and `latest_revision_accession` (the newest D/A, or
   null) and `revision_count` (number of D/As, 0 if none). A D/A never appears as its own row; rounds whose root D has not been
   seen (orphan amendments) and rounds deleted from the SEC index are excluded. Counts count rounds.
-- `Accept: text/csv`: at most 1,000 rows (the default when `limit` is not given). A given `limit` is respected and capped at
+- `Accept: text/csv`: at most 1,000 rows (the default when `limit` is not given; the maximum is `P32_API_CSV_MAX_ROWS`, and the JSON maximum of 100 is `P32_API_MAX_LIMIT`, see [configuration.md](configuration.md)). A given `limit` is respected and capped at
   1,000 (larger values are clamped to 1,000; zero or non-numeric is a 400). `X-Truncated: true` when more rows matched. CSV has
   the same two extra columns. Cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
 - `GET /v1/funding-events/:accession_no` accepts the root D **or any of its D/A accessions** and returns that round as `event`

@@ -43,7 +43,8 @@ All commands use the dev override: `docker compose -f docker-compose.yml -f dock
 | Backfill (live) | `npx tsx scripts/backfill-p32.ts --since 2026-10-01 --until <day>` |
 | Domain verification (live, capped) | `scripts/domain-verify.ts` (`--limit`, `--max-sec-requests`, `--max-fetch-calls`, `--token-stdin`) |
 | Reset permanent failures | `scripts/reset-permanent-failures.ts --all` or `--accession <no>` |
-| Retention | `scripts/retention.ts` |
+| Retention (fetch logs, snapshots, screenshots, and related-person data per [decision 128](decisions/128-related-person-retention.md)); needs `DATABASE_URL` and `SIGNALS_DATABASE_URL`; exits 1 if either part fails or `SIGNALS_DATABASE_URL` is missing; logs counts only | `docker compose --profile retention run --rm retention` (the owner schedules it on the server) |
+| Configuration reference (every threshold and limit, its default and bounds) | [configuration.md](configuration.md) |
 | Offline soak (loopback only; dev-only tool, not in the runtime image) | `npx tsx --env-file=.env demo/soak-offline.ts --duration-min 120 --log <file.jsonl>` |
 
 Why the migrate build step: `migrate` is a separate image from `app` and `run` reuses whatever image already exists, so without the build a new `migrations/*.sql` file is not in it and the run prints "No new migrations to apply" while the migration is still pending (seen with migration 013).
@@ -77,7 +78,7 @@ Resolved: the `.env.example` history (commits `445d88c`, `7bce926`, `6144531`) w
 **Still PENDING or UNVERIFIED:**
 - **arm64 runtime boot.** The Playwright image manifest lists `linux/arm64`, but nothing was booted on an arm64 host (this machine is not arm64). A local QEMU-emulated build was started and cancelled on the owner's instruction, so there is no arm64 result of any kind: the check is deferred to the real arm64 host and must be done before deploy.
 - **`BOT_INFO_URL`** points to a temporary personal GitHub Pages page with a personal contact; it must move to a company domain and mailbox before production.
-- **Related-person retention** ("keep with filing for now, revisit before deploy").
+- **Related-person retention:** decided in [decision 128](decisions/128-related-person-retention.md) (names deleted after 90 days, configurable; personal addresses never stored). **Still to do by the owner:** schedule the `retention` compose job on the server; until it runs, names stay stored.
 - **Hard denylist** was seeded in Phase 3; the owner will revisit before deploy.
 - **Weekly rebuild index** (`master.YYYYMMDD.idx` / full index) never run live.
 - **`-index.json` fallback** and rare Form D shapes (`aggregateNetAssetValueRange`, multi-issuer) never seen live.

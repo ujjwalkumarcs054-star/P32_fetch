@@ -1,3 +1,6 @@
+# Environment variables for thresholds and limits are passed through BLANK (`VAR: ${VAR:-}`): an unset or blank
+# value means "use the default", and the default lives in exactly one place, src/config.ts (see
+# docs/configuration.md). Do not add defaults for limits here.
 services:
   postgres:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
@@ -26,8 +29,8 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    mem_limit: 3g
-    shm_size: 512m
+    mem_limit: ${APP_MEM_LIMIT:-3g}
+    shm_size: ${APP_SHM_SIZE:-512m}
     depends_on:
       postgres:
         condition: service_healthy
@@ -37,16 +40,54 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       METRICS_TOKEN: ${METRICS_TOKEN:?METRICS_TOKEN is required}
       BOT_INFO_URL: ${BOT_INFO_URL:-https://example.com/bot}
-      FETCH_DEFAULT_TIMEOUT_MS: ${FETCH_DEFAULT_TIMEOUT_MS:-10000}
-      FETCH_MAX_TIMEOUT_MS: ${FETCH_MAX_TIMEOUT_MS:-30000}
-      FETCH_DEFAULT_MAX_BYTES: ${FETCH_DEFAULT_MAX_BYTES:-5242880}
-      FETCH_MAX_DECOMPRESSED_BYTES: ${FETCH_MAX_DECOMPRESSED_BYTES:-20971520}
       SHOTS_DIR: ${SHOTS_DIR:-/data/shots}
-      SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-5368709120}
-      DOMAIN_MIN_INTERVAL_MS: ${DOMAIN_MIN_INTERVAL_MS:-2000}
-      ROBOTS_CACHE_TTL_MS: ${ROBOTS_CACHE_TTL_MS:-86400000}
       SEC_USER_AGENT: ${SEC_USER_AGENT:-}
-      SEC_MAX_RPS: ${SEC_MAX_RPS:-3}
+      SEC_MAX_RPS: ${SEC_MAX_RPS:-}
+      # Fetch limits
+      FETCH_DEFAULT_TIMEOUT_MS: ${FETCH_DEFAULT_TIMEOUT_MS:-}
+      FETCH_RENDER_TIMEOUT_MS: ${FETCH_RENDER_TIMEOUT_MS:-}
+      FETCH_MAX_TIMEOUT_MS: ${FETCH_MAX_TIMEOUT_MS:-}
+      FETCH_DEFAULT_MAX_BYTES: ${FETCH_DEFAULT_MAX_BYTES:-}
+      FETCH_MAX_DECOMPRESSED_BYTES: ${FETCH_MAX_DECOMPRESSED_BYTES:-}
+      FETCH_MAX_REDIRECTS: ${FETCH_MAX_REDIRECTS:-}
+      PROXY_IDLE_TIMEOUT_MS: ${PROXY_IDLE_TIMEOUT_MS:-}
+      FETCH_MAX_TEXT_BYTES: ${FETCH_MAX_TEXT_BYTES:-}
+      SNAPSHOT_MAX_TEXT_BYTES: ${SNAPSHOT_MAX_TEXT_BYTES:-}
+      SNAPSHOT_MAX_RAW_HTML_BYTES: ${SNAPSHOT_MAX_RAW_HTML_BYTES:-}
+      HTTP_BODY_LIMIT_BYTES: ${HTTP_BODY_LIMIT_BYTES:-}
+      FETCH_AUTO_SHELL_MIN_TEXT_CHARS: ${FETCH_AUTO_SHELL_MIN_TEXT_CHARS:-}
+      FETCH_AUTO_SHELL_MARKER_TEXT_CHARS: ${FETCH_AUTO_SHELL_MARKER_TEXT_CHARS:-}
+      DIFF_MAX_LCS_LINES: ${DIFF_MAX_LCS_LINES:-}
+      # Politeness, robots and rate limiting
+      DOMAIN_MIN_INTERVAL_MS: ${DOMAIN_MIN_INTERVAL_MS:-}
+      DOMAIN_MAX_SLEEP_MS: ${DOMAIN_MAX_SLEEP_MS:-}
+      ROBOTS_CACHE_TTL_MS: ${ROBOTS_CACHE_TTL_MS:-}
+      ROBOTS_NEGATIVE_CACHE_TTL_MS: ${ROBOTS_NEGATIVE_CACHE_TTL_MS:-}
+      ROBOTS_FETCH_TIMEOUT_MS: ${ROBOTS_FETCH_TIMEOUT_MS:-}
+      ROBOTS_CRAWL_DELAY_CAP_MS: ${ROBOTS_CRAWL_DELAY_CAP_MS:-}
+      RETRY_AFTER_CAP_MS: ${RETRY_AFTER_CAP_MS:-}
+      # Browser pool and screenshots
+      BROWSER_MAX_CONCURRENT: ${BROWSER_MAX_CONCURRENT:-}
+      BROWSER_MAX_QUEUE: ${BROWSER_MAX_QUEUE:-}
+      BROWSER_RECYCLE_PAGES: ${BROWSER_RECYCLE_PAGES:-}
+      BROWSER_RECYCLE_MINUTES: ${BROWSER_RECYCLE_MINUTES:-}
+      BROWSER_BUSY_RETRY_AFTER_SECONDS: ${BROWSER_BUSY_RETRY_AFTER_SECONDS:-}
+      BROWSER_VIEWPORT_WIDTH: ${BROWSER_VIEWPORT_WIDTH:-}
+      BROWSER_VIEWPORT_HEIGHT: ${BROWSER_VIEWPORT_HEIGHT:-}
+      SCREENSHOT_MAX_HEIGHT_PX: ${SCREENSHOT_MAX_HEIGHT_PX:-}
+      SCREENSHOT_WEBP_QUALITY: ${SCREENSHOT_WEBP_QUALITY:-}
+      SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-}
+      # Raw HTML expiry is stamped when a snapshot is stored, so the app needs this one
+      RETENTION_RAW_HTML_DAYS: ${RETENTION_RAW_HTML_DAYS:-}
+      # Database pool
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
+      # P32 query API
+      P32_API_MAX_LIMIT: ${P32_API_MAX_LIMIT:-}
+      P32_API_CSV_MAX_ROWS: ${P32_API_CSV_MAX_ROWS:-}
+      P32_STATUS_RECENT_RUNS: ${P32_STATUS_RECENT_RUNS:-}
+      P32_STATUS_RECENT_FAILURES: ${P32_STATUS_RECENT_FAILURES:-}
       DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
       SIGNALS_RO_DATABASE_URL: postgres://${SIGNALS_RO_DB_USER:-signals_ro}:${SIGNALS_RO_DB_PASSWORD:?SIGNALS_RO_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     volumes:
@@ -70,6 +111,7 @@ services:
       SIGNALS_DB_PASSWORD: ${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}
       SIGNALS_RO_DB_USER: ${SIGNALS_RO_DB_USER:-signals_ro}
       SIGNALS_RO_DB_PASSWORD: ${SIGNALS_RO_DB_PASSWORD:?SIGNALS_RO_DB_PASSWORD is required}
+      SIGNALS_RO_STATEMENT_TIMEOUT_MS: ${SIGNALS_RO_STATEMENT_TIMEOUT_MS:-}
       MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     command: ["node", "dist/scripts/migrate.js"]
 
@@ -85,15 +127,77 @@ services:
     environment:
       P32_SCHEDULER_ENABLED: ${P32_SCHEDULER_ENABLED:-false}
       P32_ENVIRONMENT: ${P32_ENVIRONMENT:-dev}
-      P32_SCHEDULER_DAILY_HOUR_UTC: ${P32_SCHEDULER_DAILY_HOUR_UTC:-6}
-      P32_SCHEDULER_WEEKLY_HOUR_UTC: ${P32_SCHEDULER_WEEKLY_HOUR_UTC:-7}
       SEC_USER_AGENT: ${SEC_USER_AGENT:-}
-      SEC_MAX_RPS: ${SEC_MAX_RPS:-3}
       SLACK_ALERT_WEBHOOK_URL: ${SLACK_ALERT_WEBHOOK_URL:-}
+      # Schedule, catch-up and alerting
+      P32_SCHEDULER_DAILY_HOUR_UTC: ${P32_SCHEDULER_DAILY_HOUR_UTC:-}
+      P32_SCHEDULER_WEEKLY_HOUR_UTC: ${P32_SCHEDULER_WEEKLY_HOUR_UTC:-}
+      P32_SCHEDULER_WEEKLY_DAY_UTC: ${P32_SCHEDULER_WEEKLY_DAY_UTC:-}
+      P32_SCHEDULER_TICK_MS: ${P32_SCHEDULER_TICK_MS:-}
+      P32_SCHEDULER_DAILY_WINDOW_DAYS: ${P32_SCHEDULER_DAILY_WINDOW_DAYS:-}
+      P32_SCHEDULER_WEEKLY_WINDOW_DAYS: ${P32_SCHEDULER_WEEKLY_WINDOW_DAYS:-}
+      P32_SCHEDULER_CATCHUP_MAX_AGE_HOURS: ${P32_SCHEDULER_CATCHUP_MAX_AGE_HOURS:-}
+      P32_SCHEDULER_MIN_ATTEMPT_SPACING_HOURS: ${P32_SCHEDULER_MIN_ATTEMPT_SPACING_HOURS:-}
+      P32_STALE_ALERT_HOURS: ${P32_STALE_ALERT_HOURS:-}
+      P32_ALERT_FAILURE_RATIO: ${P32_ALERT_FAILURE_RATIO:-}
+      SLACK_ALERT_TIMEOUT_MS: ${SLACK_ALERT_TIMEOUT_MS:-}
+      # SEC client
+      SEC_MAX_RPS: ${SEC_MAX_RPS:-}
+      SEC_REQUEST_TIMEOUT_MS: ${SEC_REQUEST_TIMEOUT_MS:-}
+      SEC_CONNECT_TIMEOUT_MS: ${SEC_CONNECT_TIMEOUT_MS:-}
+      SEC_MAX_REDIRECTS: ${SEC_MAX_REDIRECTS:-}
+      SEC_MAX_RETRIES: ${SEC_MAX_RETRIES:-}
+      SEC_BACKOFF_BASE_MS: ${SEC_BACKOFF_BASE_MS:-}
+      SEC_PAUSE_ON_BLOCK_MS: ${SEC_PAUSE_ON_BLOCK_MS:-}
+      SEC_ABORT_CONSECUTIVE_403: ${SEC_ABORT_CONSECUTIVE_403:-}
+      # Collector and parser
+      P32_FORM_D_MAX_BYTES: ${P32_FORM_D_MAX_BYTES:-}
+      P32_PERMANENT_FAILURE_MAX_ATTEMPTS: ${P32_PERMANENT_FAILURE_MAX_ATTEMPTS:-}
+      P32_RECONCILE_MAX_DELETE_RATIO: ${P32_RECONCILE_MAX_DELETE_RATIO:-}
+      P32_BACKFILL_MAX_DAYS: ${P32_BACKFILL_MAX_DAYS:-}
+      P32_VEHICLE_NAME_KEYWORDS: ${P32_VEHICLE_NAME_KEYWORDS:-}
+      P32_VEHICLE_EXEMPTIONS: ${P32_VEHICLE_EXEMPTIONS:-}
+      P32_VEHICLE_INDUSTRY_KEYWORDS: ${P32_VEHICLE_INDUSTRY_KEYWORDS:-}
+      # Database pool
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
       DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
       SIGNALS_DATABASE_URL: postgres://${SIGNALS_DB_USER:-signals_app}:${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
       SIGNALS_RO_DATABASE_URL: postgres://${SIGNALS_RO_DB_USER:-signals_ro}:${SIGNALS_RO_DB_PASSWORD:?SIGNALS_RO_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
     command: ["node", "dist/scripts/p32-scheduler.js"]
+
+  # One-shot retention job (decision #128 and the fetch-side retention periods). Never started by a plain
+  # `docker compose up`. The owner schedules it on the server, for example:
+  #   docker compose --profile retention run --rm retention
+  # It needs BOTH database URLs: DATABASE_URL (fetch_app) for fetch logs, snapshots and screenshots, and
+  # SIGNALS_DATABASE_URL (signals_app) to delete related-person data. It exits non-zero if either part fails
+  # or if SIGNALS_DATABASE_URL is missing. It logs counts only.
+  retention:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["retention"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SHOTS_DIR: ${SHOTS_DIR:-/data/shots}
+      SHOTS_MAX_BYTES: ${SHOTS_MAX_BYTES:-}
+      RETENTION_FETCH_LOGS_DAYS: ${RETENTION_FETCH_LOGS_DAYS:-}
+      RETENTION_SNAPSHOT_MAX_DAYS: ${RETENTION_SNAPSHOT_MAX_DAYS:-}
+      RETENTION_SNAPSHOTS_PER_KEY: ${RETENTION_SNAPSHOTS_PER_KEY:-}
+      RETENTION_RATE_WINDOW_HOURS: ${RETENTION_RATE_WINDOW_HOURS:-}
+      RETENTION_SCREENSHOT_DAYS: ${RETENTION_SCREENSHOT_DAYS:-}
+      P32_RELATED_PERSON_RETENTION_DAYS: ${P32_RELATED_PERSON_RETENTION_DAYS:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-}
+      DB_IDLE_TIMEOUT_MS: ${DB_IDLE_TIMEOUT_MS:-}
+      DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
+      DATABASE_URL: postgres://${FETCH_DB_USER:-fetch_app}:${FETCH_DB_PASSWORD:?FETCH_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+      SIGNALS_DATABASE_URL: postgres://${SIGNALS_DB_USER:-signals_app}:${SIGNALS_DB_PASSWORD:?SIGNALS_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-fetch_service}
+    volumes:
+      - shots_data:/data/shots
+    command: ["node", "dist/scripts/retention.js"]
 
 volumes:
   pgdata:

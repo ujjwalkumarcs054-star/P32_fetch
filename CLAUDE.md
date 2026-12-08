@@ -16,6 +16,7 @@ The spec is ANTIGRAVITY_SPEC.md. Decisions and assumptions are in docs/decisions
 - No new npm dependencies without asking first. Never run `npm audit fix --force`.
 - Never read, print or paste the contents of .env. Never commit .env. Secrets come only from .env via src/config.ts.
 - process.env is read only in src/config.ts. Test-only hooks are injected in code, never read from env or config.
+- Thresholds and limits have one default each, in src/config.ts (CONFIG_DEFAULTS), and are documented in docs/configuration.md. A new limit needs a config variable, its docs row and a compose passthrough in the same change (tests/config-guards.test.ts enforces this).
 - No --no-sandbox for Chromium.
 - Use sanitizeErrorMessage in every catch. Never log database URLs, tokens, webhook URLs, raw XML or related-person names.
 - Do not change SSRF rules (src/fetch/ssrf.ts, proxy.ts, safe-fetch.ts), blocked IP ranges, robots allow/deny behaviour or browser sandbox settings unless the task explicitly says so. Flag such changes for senior review.
@@ -24,6 +25,7 @@ The spec is ANTIGRAVITY_SPEC.md. Decisions and assumptions are in docs/decisions
 ## Live requests
 - No requests to sec.gov, data.sec.gov or any company website without explicit approval for that specific run, with a stated request cap.
 - Abort on SEC 403 or repeated 429. No automatic retries in approved live runs.
+- SEC request rate: the default stays 3 req/s. `SEC_MAX_RPS` may be raised, but the hard ceiling is now 10 req/s (SEC's published limit); a higher value fails startup. Approved live runs use the default unless the approval says otherwise.
 - The scheduler (P32_SCHEDULER_ENABLED) is controlled by the owner. Do not enable or disable it yourself.
 
 ## Local dev notes

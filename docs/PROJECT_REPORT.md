@@ -168,7 +168,7 @@ Details: [consumer-wiring.md](consumer-wiring.md).
 | Full-page screenshot | height capped at 8,000 px, WebP | [decisions.md](decisions.md) Phase 3 |
 | Container | `mem_limit: 3g`, `shm_size: 512m`, no `--no-sandbox` | [docker-compose.yml](../docker-compose.yml) |
 
-Compose does not pass `FETCH_RENDER_TIMEOUT_MS` or the `BROWSER_*` variables to `app`, so their defaults apply.
+Compose does not pass `FETCH_RENDER_TIMEOUT_MS` or the `BROWSER_*` variables to `app`, so their defaults apply. *(Changed on branch `config-all`: compose now passes every limit through blank, and every value in this table is an environment variable; see [configuration.md](configuration.md).)*
 
 ### 4.5 The three SSRF layers
 
@@ -232,7 +232,7 @@ The full requested URL is stored in the log. A caller who puts a secret in a URL
 5. Dedupe, round assignment and tags run (below).
 6. The app serves rounds through three read-only views. Domain verification is a separate manual step that goes through FETCH.
 
-All SEC requests share one Postgres-backed gate of at most 3 req/s, retries included. A 403 or 429 starts a shared 10-minute pause.
+All SEC requests share one Postgres-backed gate of at most 3 req/s, retries included. A 403 or 429 starts a shared 10-minute pause. *(Changed on branch `config-all`: 3 req/s is now the default of `SEC_MAX_RPS`; the hard ceiling is 10 req/s, SEC's published limit, and a higher value fails startup. The pause can only be made longer than 10 minutes.)*
 Only `www.sec.gov` and `data.sec.gov` are allowed, and redirects off those hosts are refused. The user agent comes from `SEC_USER_AGENT` and must include a monitored contact.
 
 ### 5.2 Schema
@@ -686,7 +686,7 @@ Also for the reviewer: the `signals_app` write grants on views (section 6.4). Fi
 - **P32 and scheduler:** `SEC_USER_AGENT`, `SEC_MAX_RPS`, `SIGNALS_DATABASE_URL`, `P32_SCHEDULER_ENABLED`, `P32_SCHEDULER_DAILY_HOUR_UTC`, `P32_SCHEDULER_WEEKLY_HOUR_UTC`, `P32_ENVIRONMENT`, `SLACK_ALERT_WEBHOOK_URL`.
 - **Migrate service only:** `MIGRATION_DATABASE_URL`.
 
-Source: [review-guide.md](review-guide.md) section 4. Compose does not pass `FETCH_RENDER_TIMEOUT_MS` or the `BROWSER_*` names to `app`.
+Source: [review-guide.md](review-guide.md) section 4. Compose did not pass `FETCH_RENDER_TIMEOUT_MS` or the `BROWSER_*` names to `app` when this list was written; the current full list is in [configuration.md](configuration.md).
 
 ### 13.3 Build migrate, then run it twice
 

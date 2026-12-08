@@ -37,7 +37,7 @@ Tags: `[OFFLINE]` = done offline in this phase. `[NOT CHECKED]` = could not be c
 | `src/config.ts` | the only reader of `process.env` (plus `loadTestDbUrls`) | `79982c8` | review item 3 (`loadEnvFile`) |
 | `src/shared/sanitize.ts` | secret redaction in error text | `79982c8` | none |
 | `src/shared/metrics.ts` | `/metrics`, bounded labels | `79982c8` | none |
-| `src/p32/edgar-client.ts` | SEC 3 req/s cap, 403/429 pause | `a082cba` | none |
+| `src/p32/edgar-client.ts` | SEC 3 req/s cap, 403/429 pause (config-all: default 3 req/s, ceiling 10, pause at least 10 min) | `a082cba` | none |
 | `src/p32/alerts.ts` | Slack webhook, payload minimisation | `79982c8` | none |
 | `scripts/create-token.ts` | creates hashed tokens | `6144531` | none |
 | `scripts/migrate.ts` | owner-role migrations, role bootstrap | `6144531` | none |
