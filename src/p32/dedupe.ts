@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import type { ParsedFormD } from './parser.js';
+import { redactForStorage } from './redact.js';
 
 export interface FilingIngestInput {
   accessionNo: string;
@@ -152,7 +153,8 @@ async function insertRelatedPersons(
   eventId: number,
   parsed: ParsedFormD,
 ): Promise<void> {
-  // Privacy rule: insert ONLY name and roles (never street addresses).
+  // Privacy rule: insert ONLY name and roles (never street addresses). Names are deleted after the
+  // retention period (P32_RELATED_PERSON_RETENTION_DAYS, decision #128) by scripts/retention.ts.
   for (const person of parsed.relatedPersons) {
     await client.query(
       `INSERT INTO "signals".funding_related_persons (event_id, name, roles)
@@ -177,6 +179,9 @@ export async function storeParsedFormD(
     await client.query('BEGIN');
 
     const { parsed } = input;
+    // Decision #128: the stored copy never holds a related person's address. The parser already ran on the
+    // original XML; only the copy written to raw_xml is redacted.
+    const storedXml = redactForStorage(input.rawXml);
     const effectiveIndexDay = input.indexDay ?? input.filedDate;
     const isAmendmentRow = parsed.formType === 'D/A' || parsed.isAmendment;
     const formTypeValue: 'D' | 'D/A' = isAmendmentRow ? 'D/A' : 'D';
@@ -271,7 +276,7 @@ export async function storeParsedFormD(
         isAmendmentRow,
         previousAccessionNo,
         roundRootAccession,
-        input.rawXml,
+        storedXml,
         input.sourceUrl,
       ],
     );

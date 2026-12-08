@@ -74,7 +74,12 @@ describe('Retention enforcement script', () => {
       await expect(fs.stat(oldShotPath)).rejects.toThrow();
       await expect(fs.stat(capOldestPath)).rejects.toThrow();
       await expect(fs.stat(capNewerPath)).resolves.toBeDefined();
-      expect(queries.some((q) => q.sql.includes('r.rn > 30'))).toBe(true);
+      // The per-key snapshot limit is a bound parameter now (RETENTION_SNAPSHOTS_PER_KEY, default 30), and the
+      // age cutoff is the snapshot max age (default 90 days) rather than the fetch-log cutoff.
+      const snapshotQuery = queries.find((q) => q.sql.includes('r.rn > $2'));
+      expect(snapshotQuery).toBeDefined();
+      expect(snapshotQuery?.params?.[1]).toBe(30);
+      expect((snapshotQuery?.params?.[0] as Date).toISOString()).toBe('2026-09-03T12:00:00.000Z');
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
