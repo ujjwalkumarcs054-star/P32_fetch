@@ -755,7 +755,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       parseDailyFormIndexStrict('Form Type  Company Name\n----------\nD  CutOffCorpWithoutCikOrFile'),
     ).toThrowError(EdgarClientError);
 
-    expect(LATEST_SCHEMA_MIGRATION).toBe('012_fetch_logs_robots_too_large.sql');
+    expect(LATEST_SCHEMA_MIGRATION).toBe('013_funding_rounds_root_identity.sql');
 
     const missingTablePool = {
       async query() {
@@ -767,7 +767,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(missingTablePool)).rejects.toThrowError(
-      /012_fetch_logs_robots_too_large\.sql/,
+      /013_funding_rounds_root_identity\.sql/,
     );
 
     const outdatedPool = {
@@ -776,7 +776,7 @@ describe('Phase 5: P32 EDGAR Client, Index Reader, Form D Parser & Signals Schem
       },
     } as unknown as Pick<Pool, 'query'>;
     await expect(verifyLatestMigration(outdatedPool)).rejects.toThrowError(
-      /012_fetch_logs_robots_too_large\.sql/,
+      /013_funding_rounds_root_identity\.sql/,
     );
 
     const upToDatePool = {

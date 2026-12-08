@@ -277,7 +277,7 @@ export function createPool(connectionString: string, limits: PoolLimits = {}): P
   });
 }
 
-export const LATEST_SCHEMA_MIGRATION = '012_fetch_logs_robots_too_large.sql';
+export const LATEST_SCHEMA_MIGRATION = '013_funding_rounds_root_identity.sql';
 
 export async function verifyLatestMigration(
   pool: Pick<Pool, 'query'>,

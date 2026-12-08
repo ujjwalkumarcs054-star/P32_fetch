@@ -616,7 +616,7 @@ describe('Phase 6: P32 Postgres Integration (Throwaway DB, Offline Fixtures Only
       }
 
       expect(exitCode).not.toBe(0);
-      expect(combined).toContain('012_fetch_logs_robots_too_large.sql');
+      expect(combined).toContain('013_funding_rounds_root_identity.sql');
       if (secretPw) {
         expect(combined).not.toContain(secretPw);
       }
